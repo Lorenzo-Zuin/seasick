@@ -3,7 +3,7 @@
   "name": "seasick",
   "main": "src/server/index.ts",
   "compatibility_date": "2026-12-01",
-  "workers_dev": true,
+  "workers_dev": false,
   "routes": [{ "pattern": "seasick.lorenzozuin.com", "custom_domain": true }],
   "send_metrics": false,
   "preview_urls": false,

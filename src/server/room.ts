@@ -83,6 +83,10 @@ const SKIP_MS = 2000;
 const SEAT_GRACE_MS = 25_000;
 const EMPTY_MS = 3 * 60_000;
 const UNUSED_MS = 10 * 60_000;
+/** Ogni quanto una stanza senza altre scadenze controlla chi è ancora collegato. */
+const CHECK_MS = 6 * 3_600_000;
+/** Connessioni aperte e mai entrate in stanza che si tengono: oltre questo numero si chiudono le più vecchie. */
+const IDLE_MAX = 8;
 const AWAY_TURN_MS = 12_000;
 const MAX_MSG = 4096;
 const CHAT_KEEP = 60;
@@ -106,6 +110,8 @@ export class Room extends DurableObject<Env> {
   private pace = new Map<string, number>();
   private news: Promise<unknown> = Promise.resolve();
   private traffic = new WeakMap<WebSocket, { from: number; n: number }>();
+  /** Il prossimo controllo di chi è collegato, se è l'unica scadenza della stanza. */
+  private checkAt: number | null = null;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -149,7 +155,25 @@ export class Room extends DurableObject<Env> {
     const { 0: client, 1: server } = new WebSocketPair();
     this.ctx.acceptWebSocket(server);
     if (!this.s) this.fail(server, 'no-room', 4404);
+    else this.trim(server);
     return new Response(null, { status: 101, webSocket: client });
+  }
+
+  /** Chi si collega senza entrare in stanza non può accumulare connessioni: restano solo le ultime arrivate. */
+  private trim(latest: WebSocket): void {
+    latest.serializeAttachment({ at: Date.now() });
+    const idle = this.ctx
+      .getWebSockets()
+      .map((ws) => ({ ws, tag: ws.deserializeAttachment() as { id?: string; at?: number } | null }))
+      .filter(({ tag }) => !tag?.id)
+      .sort((a, b) => (a.tag?.at ?? 0) - (b.tag?.at ?? 0));
+    for (const { ws } of idle.slice(0, -IDLE_MAX)) {
+      try {
+        ws.close(1013, 'idle');
+      } catch {
+        // Era già in chiusura.
+      }
+    }
   }
 
   async webSocketMessage(ws: WebSocket, raw: string | ArrayBuffer): Promise<void> {
@@ -717,6 +741,8 @@ export class Room extends DurableObject<Env> {
   async alarm(): Promise<void> {
     const s = this.s;
     if (!s) return;
+    // Una connessione può cadere senza avviso: chi non c'è più libera il posto, e la stanza vuota si cancella.
+    await this.recount();
     const now = Date.now();
     const ev: GameEvent[] = [];
 
@@ -818,8 +844,15 @@ export class Room extends DurableObject<Env> {
       for (const p of s.players) if (!p.bot && p.goneAt !== null) times.push(p.goneAt + SEAT_GRACE_MS);
     }
     const next = Math.min(...times);
-    if (Number.isFinite(next)) await this.ctx.storage.setAlarm(Math.max(next, Date.now() + 20));
-    else await this.ctx.storage.deleteAlarm();
+    if (Number.isFinite(next)) {
+      this.checkAt = null;
+      return this.ctx.storage.setAlarm(Math.max(next, Date.now() + 20));
+    }
+    // Senza altre scadenze resta un controllo ogni tanto: una stanza che nessuno sveglia più non rimane salvata per sempre.
+    // Il controllo già fissato non si sposta a ogni salvataggio.
+    if (this.checkAt !== null && this.checkAt > Date.now()) return;
+    this.checkAt = Date.now() + CHECK_MS;
+    await this.ctx.storage.setAlarm(this.checkAt);
   }
 
   /** La stanza vista da un giocatore: le navi avversarie a galla non escono mai dal server. */
