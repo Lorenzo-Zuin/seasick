@@ -28,7 +28,7 @@ A fine partita si può fare una cartolina con la propria flotta, da mandare agli
 | `npm run build` | Prepara il gioco in `dist` |
 | `npm run serve` | Avvia tutto in locale su http://localhost:8787 (prima serve `build`) |
 | `npm test` | Prova le regole, le mosse e la stanza del server, con partite intere giocate dai bot |
-| `npm run sim` | Gioca partite complete contro il server locale. Accetta un altro indirizzo e le parti da provare: `npm run sim -- https://… folla,bot`. Le parti `1v1` e `1v1v1` scrivono in classifica |
+| `npm run sim` | Gioca partite complete contro il server locale. Accetta un altro indirizzo e le parti da provare: `npm run sim -- https://… folla,bot`. La parte `calma` scrive in classifica |
 | `npm run deploy` | Controlla i tipi, prova le regole, prepara il gioco e lo rilascia su Cloudflare |
 
 ## Classifica e nomi
@@ -53,3 +53,5 @@ I nomi volgari sono fermati da `src/shared/names.ts`, sia nella pagina sia sul s
 
 Il server non manda mai al browser la posizione delle navi avversarie ancora a galla.
 Le partite con i bot non entrano in classifica.
+Non ci entrano nemmeno quelle più corte di metà delle animazioni dei loro tiri (`LEAST` in `src/server/room.ts`): le ha giocate un programma.
+Ogni giocatore ha al massimo 20 partite valide al giorno (`DAY_MAX` in `src/server/scores.ts`).

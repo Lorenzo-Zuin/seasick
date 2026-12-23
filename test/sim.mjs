@@ -12,7 +12,11 @@ const STYLES = ['marina', 'pirati', 'paperelle', 'serenissima', 'galattica'];
 const fleet = () => KINDS.map((kind, i) => ({ kind, x: 0, y: i, vertical: false, style: STYLES[i % STYLES.length] }));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failures = 0;
-/** Punti di fine partita, da ritrovare in classifica. */
+/** Un numero diverso a ogni esecuzione, per non confondere i nomi con quelli già in classifica. */
+const RUN = String(Date.now() % 9000 + 1000);
+/** Punti delle partite giocate a raffica: in classifica non devono comparire. */
+const rushed = [];
+/** Punti della partita giocata al ritmo di una persona: devono comparire. */
 const results = [];
 const check = (name, ok, extra = '') => {
   name = `[${part.getStore() ?? 'fine'}] ${name}`;
@@ -108,7 +112,7 @@ async function playOut(clients) {
 
 async function match(mode) {
   const { code } = await post('/api/rooms', { mode });
-  const cs = Array.from({ length: mode }, (_, i) => new Client(`Prova ${mode}${i}`));
+  const cs = Array.from({ length: mode }, (_, i) => new Client(`Prova ${mode}${i} ${RUN}`));
   for (const c of cs) await c.connect(code);
   await Promise.all(cs.map((c) => c.until(() => c.room?.players.length === mode, 'stanza piena')));
   check('conto alla rovescia del posizionamento', cs[0].room.msLeft > 80000);
@@ -150,7 +154,7 @@ async function match(mode) {
   check('navi avversarie mai rivelate prima di affondare', cs.every((c) => c.leaks === 0), cs.map((c) => c.leaks).join());
   check('bandiere diverse', new Set(r.players.map((p) => p.flag)).size === mode);
   const win = r.players.find((p) => p.id === r.winner);
-  results.push(...r.players.map((p) => ({ nick: p.nick, points: p.points })));
+  rushed.push(...r.players.map((p) => ({ nick: p.nick, points: p.points })));
   check('punti del vincitore', win.points === win.stats.hits * 10 + win.stats.sunk * 30 + (mode === 2 ? 100 : 150), String(win.points));
 
   for (const c of cs) c.send({ t: 'rematch' });
@@ -163,6 +167,33 @@ async function match(mode) {
   await cs[1].until(() => cs[1].events.some((e) => e.t === 'desert'), 'abbandono');
   check('abbandono gestito', mode === 2 ? cs[1].room.phase === 'over' : cs[1].room.phase === 'playing');
   for (const c of cs) c.ws.close();
+}
+
+/** Dieci tiri al ritmo delle animazioni, poi uno dei due si arrende: la partita vale per la classifica. */
+async function paced() {
+  const { code } = await post('/api/rooms', { mode: 2 });
+  const cs = [0, 1].map((i) => new Client(`Calma ${i} ${RUN}`));
+  for (const c of cs) await c.connect(code);
+  await Promise.all(cs.map((c) => c.until(() => c.room?.players.length === 2, 'stanza piena')));
+  for (const c of cs) c.send({ t: 'fleet', ships: fleet(), ready: true });
+  await Promise.all(cs.map((c) => c.until(() => c.room.phase === 'playing', 'inizio')));
+  // Il primo fa un centro e poi sbaglia, così hanno punti tutti e due. L'altro tira sempre a segno.
+  const first = cs.find((c) => c.room.turn === c.room.you);
+  const second = cs.find((c) => c !== first);
+  const plan = [[first, 0], [first, 99], ...[0, 1, 2, 3, 4, 10, 11, 12].map((at) => [second, at])];
+  for (const [c, at] of plan) {
+    const seen = cs.map((q) => q.events.length);
+    c.send({ t: 'fire', target: cs.find((q) => q !== c).room.you, x: at % 10, y: Math.floor(at / 10) });
+    await Promise.all(cs.map((q, i) => q.until(() => q.events.length > seen[i], 'esito del tiro')));
+    // Quanto dura l'animazione nel gioco, più un attimo per scegliere la casella.
+    await sleep({ miss: 1800, hit: 2100, sunk: 4000 }[c.events.at(-1).result] + 300);
+  }
+  first.send({ t: 'leave' });
+  await second.until(() => second.room.phase === 'over', 'fine per abbandono');
+  check('partita al ritmo di una persona: dieci tiri e un vincitore', second.room.winner === second.room.you && second.room.players.every((p) => p.points > 0));
+  results.push(...second.room.players.map((p) => ({ nick: p.nick, points: p.points })));
+  await sleep(500);
+  second.send({ t: 'leave' });
 }
 
 async function quick() {
@@ -391,6 +422,7 @@ async function moves() {
 const PARTS = {
   '1v1': () => match(2),
   '1v1v1': () => match(3),
+  calma: paced,
   veloce: async () => {
     await quick();
     await crowd(2, 5);
@@ -404,15 +436,15 @@ const PARTS = {
 const chosen = process.argv[3]?.split(',') ?? Object.keys(PARTS);
 await Promise.all(chosen.map((name) => part.run(name, PARTS[name])));
 
-// Senza le due partite complete non c'è niente da cercare in classifica.
-if (chosen.includes('1v1') && chosen.includes('1v1v1')) {
+// Senza partite complete non c'è niente da cercare in classifica.
+if (rushed.length || results.length) {
   const { rows } = await (await fetch(BASE + '/api/leaderboard')).json();
-  const listed = ({ nick, points }) => rows.some((r) => r.nick === nick && r.points === points);
-  // La classifica mostra i primi venti: chi ha meno punti dell'ultimo può mancare. Chi ha zero punti non entra mai.
-  const missing = results.filter((p) => p.points > 0 && !listed(p) && !(rows.length === 20 && p.points <= rows[19].points));
-  check('classifica: ci sono tutti quelli che hanno fatto punti', results.length === 5 && !missing.length, JSON.stringify({ missing, rows }));
+  const extra = JSON.stringify({ rushed, results, rows });
+  check('classifica: le partite a raffica non ci sono', !rushed.some((p) => rows.some((r) => r.nick === p.nick)), extra);
+  // La classifica mostra i primi venti: chi ha meno punti dell'ultimo può mancare.
+  const missing = results.filter((p) => !rows.some((r) => r.nick === p.nick && r.points === p.points) && !(rows.length === 20 && p.points <= rows[19].points));
+  check('classifica: la partita al ritmo di una persona c’è', !missing.length, extra);
   check('classifica: nessuno a zero punti', rows.every((r) => r.points > 0), JSON.stringify(rows));
-  console.log('     punti di fine partita: ' + results.map((p) => `${p.nick} ${p.points}`).join(', '));
   check('classifica ordinata e senza dati riservati', rows.every((r, i) => !i || rows[i - 1].points >= r.points) && !JSON.stringify(rows).includes('lid'), JSON.stringify(rows));
 }
 
