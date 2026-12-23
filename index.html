@@ -63,11 +63,22 @@
         </header>
         <p class="tip">Trascina una nave per spostarla, cliccala per girarla.</p>
         <ul id="seats"></ul>
+        <div id="rules" hidden>
+          <fieldset id="best">
+            <legend>Quante partite</legend>
+            <label><input type="radio" name="best" value="1" checked /><span>Una</span></label>
+            <label><input type="radio" name="best" value="3" /><span></span></label>
+            <label><input type="radio" name="best" value="5" /><span></span></label>
+          </fieldset>
+          <label class="tick"><input type="checkbox" id="moves-on" checked /><span>Mosse speciali</span></label>
+        </div>
+        <p id="rules-text"></p>
         <div role="group" aria-labelledby="all-label">
           <span id="all-label">Stile per tutta la flotta</span>
           <div class="all-styles" id="all-styles"></div>
         </div>
         <ul id="fleet"></ul>
+        <div id="my-move" hidden></div>
         <div class="row even">
           <button type="button" class="plain" id="shuffle">Rimescola</button>
           <button type="button" class="flagbtn" id="ready">Pronti!</button>
@@ -80,8 +91,12 @@
       <div id="bottom" data-pad="bottom">
         <div id="targets" role="group" aria-label="Chi colpisci?" hidden></div>
         <p id="caption" aria-live="polite"></p>
-        <button type="button" class="flagbtn" id="fire" hidden></button>
+        <div id="go">
+          <button type="button" class="plain" id="spin" hidden>Gira</button>
+          <button type="button" class="flagbtn" id="fire" hidden></button>
+        </div>
       </div>
+      <button type="button" id="move" hidden></button>
       <div id="emotes">
         <div id="emote-list" hidden></div>
         <button type="button" class="round" id="emote-btn" aria-expanded="false" aria-label="Reazioni" title="Reazioni">
@@ -96,11 +111,13 @@
       <div class="kiosk">
         <h2 id="end-title"></h2>
         <p id="end-text"></p>
+        <p id="series" hidden></p>
         <table id="standings"></table>
         <div class="row even">
           <button type="button" class="plain" id="to-port">Torna al porto</button>
           <button type="button" class="flagbtn" id="rematch">Rivincita</button>
         </div>
+        <button type="button" class="plain" id="card">Fai una cartolina</button>
         <div class="today" data-today></div>
       </div>
     </section>
@@ -161,6 +178,17 @@
     <dialog id="scores" class="kiosk">
       <div id="room-scores"></div>
       <div class="today" data-today></div>
+      <form method="dialog"><button class="plain">Chiudi</button></form>
+    </dialog>
+
+    <dialog id="postcard" class="kiosk">
+      <h2>Cartolina</h2>
+      <img id="card-img" alt="" />
+      <div class="row even">
+        <button type="button" class="plain" id="card-copy">Copia</button>
+        <button type="button" class="plain" id="card-save">Scarica</button>
+        <button type="button" class="flagbtn" id="card-share">Manda</button>
+      </div>
       <form method="dialog"><button class="plain">Chiudi</button></form>
     </dialog>
 

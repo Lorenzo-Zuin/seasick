@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import type { Kind, PlayerView, Ship } from '../../shared/types';
+import type { Held, Kind, PlayerView, Ship } from '../../shared/types';
 import { CELLS, SIZE, isSunk, shipCells } from '../../shared/rules';
 import { FLAGS, drawFlag } from '../flags';
 import { Kit, ball, canvasTexture, cyl, dispose, ease, wave } from './kit';
@@ -39,6 +39,10 @@ export class Board {
   private readonly flag: THREE.Mesh;
   private readonly labels = new THREE.Group();
   private smoke = 0;
+  /** Papere esca visibili: la propria, e quelle scoperte. */
+  private readonly ducks = new Map<number, ShipModel>();
+  /** Chi trattiene il giocatore che salterà il turno: un disco volante o una papera soddisfatta. */
+  private keeper: { why: Held; model: ShipModel; beam: THREE.Mesh | null; k: number; leaving: boolean } | null = null;
 
   constructor(
     readonly index: number, public x: number, public z: number, readonly mine: boolean, flag: number,
@@ -195,6 +199,70 @@ export class Board {
         this.ships.delete(kind);
       }
     }
+    const ducks = [...p.shots].flatMap((c, i) => (c === 'q' ? [i] : []));
+    if (p.decoy !== null) ducks.push(p.decoy);
+    for (const [at, m] of this.ducks) {
+      if (ducks.includes(at)) continue;
+      dispose(m.root);
+      this.ducks.delete(at);
+    }
+    for (const at of ducks) this.duck(at);
+    this.hold(p.held);
+  }
+
+  /** La papera esca in una casella. Il salvagente la distingue dalle navi vere. */
+  duck(at: number): ShipModel {
+    const had = this.ducks.get(at);
+    if (had) return had;
+    const m = new ShipModel('motovedetta', 'paperelle');
+    m.root.scale.setScalar(0.46);
+    m.root.position.set((at % SIZE) - 4.5, 0, Math.floor(at / SIZE) - 4.5);
+    const belt = new Kit();
+    for (let i = 0; i < 8; i++) belt.add(ball(0.24, 12), i % 2 ? '#ffffff' : '#ef3e2c', { p: [Math.cos((i / 8) * Math.PI * 2) * 0.92, 0.02, Math.sin((i / 8) * Math.PI * 2) * 0.78], s: [1.35, 0.8, 1.35] });
+    m.body.add(belt.build());
+    this.group.add(m.root);
+    this.ducks.set(at, m);
+    void this.fx.run(700, (k) => (m.pose.lift = 2.2 * (1 - ease.elastic(k))));
+    return m;
+  }
+
+  hold(why: Held | null): void {
+    if (this.keeper?.why === why && !this.keeper.leaving) return;
+    if (this.keeper) this.keeper.leaving = true;
+    if (!why || this.keeper) return;
+    const model = why === 'raggio' ? new ShipModel('incrociatore', 'galattica', false) : new ShipModel('motovedetta', 'paperelle');
+    model.root.scale.setScalar(why === 'raggio' ? 0.8 : 0.9);
+    let beam: THREE.Mesh | null = null;
+    if (why === 'raggio') {
+      beam = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.3, 0.95, 1.7, 24, 1, true).translate(0, -0.85, 0),
+        new THREE.MeshBasicMaterial({ color: '#b8ff9e', transparent: true, opacity: 0.42, side: THREE.DoubleSide, depthWrite: false }),
+      );
+      this.group.add(beam);
+    }
+    this.group.add(model.root);
+    this.keeper = { why, model, beam, k: 0, leaving: false };
+  }
+
+  private updateKeeper(t: number, dt: number, look: THREE.Vector3 | null): void {
+    const q = this.keeper;
+    if (!q) return;
+    q.k = THREE.MathUtils.clamp(q.k + (q.leaving ? -dt : dt) * 1.4, 0, 1);
+    const { root } = q.model;
+    const near = ease.out(q.k);
+    // Sul pennone della bandiera: fuori dalla griglia, così non copre nessuna casella.
+    if (q.why === 'raggio') {
+      root.position.set(-6.2 + (1 - near) * 5, 1.75 + (1 - near) * 9 + Math.sin(t * 2) * 0.1 + this.ocean.level, -4.7);
+      q.beam!.position.copy(root.position);
+      q.beam!.scale.setScalar(Math.max(0.01, near * near));
+    } else root.position.set(-6.5, this.ocean.level - (1 - near) * 2.2 + Math.abs(Math.sin(t * 5)) * 0.18, -4.1);
+    root.rotation.y = q.why === 'raggio' ? 0 : -0.9 + Math.sin(t * 5) * 0.2;
+    q.model.update(t, dt, 0, look, 1);
+    if (q.leaving && q.k === 0) {
+      dispose(root);
+      if (q.beam) dispose(q.beam);
+      this.keeper = null;
+    }
   }
 
   wreck(m: ShipModel, animate: boolean): Promise<void> {
@@ -217,6 +285,9 @@ export class Board {
   clear(): void {
     for (const m of this.ships.values()) dispose(m.root);
     this.ships.clear();
+    for (const m of this.ducks.values()) dispose(m.root);
+    this.ducks.clear();
+    this.hold(null);
     this.placed = [];
     this.setShots('.'.repeat(CELLS));
   }
@@ -278,6 +349,13 @@ export class Board {
     }
     d.rotation.set(0, 0, 0);
     this.pegs.instanceMatrix.needsUpdate = true;
+
+    this.updateKeeper(t, dt, look);
+    for (const m of this.ducks.values()) {
+      const p = m.root.position;
+      p.y = this.ocean.height(this.x + p.x, this.z + p.z);
+      m.update(t, dt, 0, look, sway);
+    }
 
     for (const m of this.ships.values()) {
       const p = m.root.position;

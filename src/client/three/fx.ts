@@ -5,6 +5,7 @@ import type { Ocean } from './ocean';
 
 const { PI } = Math;
 const HALF = PI / 2;
+const up = new THREE.Vector3(0, 1, 0);
 export const rnd = (a: number, b: number) => a + Math.random() * (b - a);
 export const pick = <T>(l: readonly T[]): T => l[Math.floor(Math.random() * l.length)];
 
@@ -320,6 +321,49 @@ export class Fx {
       }
     });
     dispose(shell);
+  }
+
+  /** Tre palle legate da una catena: girano in volo e si aprono sulle caselle d'arrivo. */
+  async flyChain(a: THREE.Vector3, goals: readonly THREE.Vector3[], ms: number): Promise<void> {
+    const balls = goals.map(() => makeShell('pirati'));
+    const links = Array.from({ length: (goals.length - 1) * 4 }, (_, i) => {
+      const m = new Kit().add(ring(0.085, 0.026), '#9aa1ad', { r: [i % 2 ? HALF : 0, 0, 0], s: [1.35, 1, 1] }).build();
+      this.group.add(m);
+      return m;
+    });
+    this.group.add(...balls);
+    const end = goals[Math.floor(goals.length / 2)];
+    const start = a.clone().setY(Math.max(a.y, 0.6));
+    const curve = new THREE.QuadraticBezierCurve3(start, start.clone().lerp(end, 0.5).setY(Math.min(9, start.distanceTo(end) * 0.42) + end.y), end);
+    const mid = new THREE.Vector3();
+    const x = new THREE.Vector3(1, 0, 0);
+    const spin = new THREE.Vector3();
+    await this.run(ms, (k) => {
+      curve.getPoint(k, mid);
+      const left = (1 - k) * 13;
+      balls.forEach((b, i) => {
+        // Lo scarto dal centro ruota sempre meno e all'arrivo coincide con la casella.
+        spin.copy(goals[i]).sub(end).applyAxisAngle(up, left).multiplyScalar(0.55 + 0.45 * k);
+        b.position.copy(mid).add(spin);
+        b.rotation.set(k * 12, 0, k * 9);
+      });
+      links.forEach((m, i) => {
+        const [p, q] = [balls[Math.floor(i / 4)].position, balls[Math.floor(i / 4) + 1].position];
+        m.position.lerpVectors(p, q, ((i % 4) + 1) / 5);
+        m.quaternion.setFromUnitVectors(x, spin.copy(q).sub(p).normalize());
+      });
+      this.spark(pick(balls).position, pick(['#ffd24a', '#ff7a1a']), { life: 0.4, from: 0.08, to: 0 });
+    });
+    for (const m of [...balls, ...links]) dispose(m);
+  }
+
+  /** Pioggia di roba da mangiare. */
+  feast(p: THREE.Vector3): void {
+    for (let i = 0; i < 60; i++) {
+      this.puff(new THREE.Vector3(p.x + rnd(-3.4, 3.4), p.y + rnd(3, 8), p.z + rnd(-3, 3)), pick(['#e63b2e', '#ffd21f', '#8ac34a', '#f2c48d', '#ff8fb8', '#fff4dc']), {
+        v: [rnd(-0.6, 0.6), rnd(-2, 0), rnd(-0.6, 0.6)], g: 9, life: rnd(1, 1.7), from: rnd(0.1, 0.26), to: 0.08, spin: rnd(2, 8), sink: true,
+      });
+    }
   }
 
   confetti(center: THREE.Vector3, n = 90): void {

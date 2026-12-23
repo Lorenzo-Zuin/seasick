@@ -2,13 +2,17 @@ import '@fontsource/shrikhand/latin-400.css';
 import '@fontsource/shrikhand/latin-ext-400.css';
 import '@fontsource-variable/gabarito/index.css';
 import './style.css';
-import type { ErrorCode, GameEvent, Kind, PlayerView, RoomView, ScoreRow, ServerMsg, Ship, StyleId } from '../shared/types';
+import type { Best, ErrorCode, GameEvent, Kind, MoveId, PlayerView, RoomView, ScoreRow, ServerMsg, Ship, StyleId } from '../shared/types';
 import { FLEET, SIZE, STYLES, TURN_MS, cellIndex, cellName, parseFleet } from '../shared/rules';
+import { FLAGSHIP, MOVE_OF, chainCells, decoyFits, sonarCells, winsNeeded } from '../shared/moves';
 import { sound } from './audio';
 import { Chat, faceButtons } from './chat';
 import { $, h, svg } from './dom';
 import { EGGS, discover, found, listen, season, wordEgg } from './eggs';
 import { flagSvg } from './flags';
+import { MOVES, chainText, goText, howText, quackText, shoutOf, skipText, tell } from './moves';
+import { Notice } from './notice';
+import { PHOTO_SIZE, describe, makePostcard } from './postcard';
 import { Crowded, Net, askRoom, type Link } from './net';
 import { BOTTLE_NOTES, EMOTE_FACES, NICKS, SHIP_NAMES, STYLE_NAMES, line } from './texts';
 import { Ambient } from './three/ambient';
@@ -16,6 +20,7 @@ import { Stage, type StageEvents } from './three/stage';
 import { makeThumbs } from './three/thumbs';
 
 type Shot = Extract<GameEvent, { t: 'shot' }>;
+type Move = Extract<GameEvent, { t: 'move' }>;
 type Screen = 'boot' | 'home' | 'lobby' | 'playing' | 'over';
 
 const any = <T>(l: readonly T[]): T => l[Math.floor(Math.random() * l.length)];
@@ -38,6 +43,18 @@ class Game {
   private aim: [number, number] | null = null;
   private fired = false;
   private deadline = 0;
+  /** Mossa speciale scelta e non ancora confermata. */
+  private arming: MoveId | null = null;
+  /** Palla incatenata in verticale. */
+  private upright = false;
+  /** Nave che l'acqua alta sposterà. */
+  private moving: Ship | null = null;
+  private readonly notice = new Notice();
+  /** L'ultima partita finita, per la cartolina: chi esce dopo ci resta. */
+  private ended: RoomView | null = null;
+  private card: File | null = null;
+  private lastTurn = '';
+  private hurryTimer = 0;
   private wantBots = 0;
   /** Tentativi rimasti se la stanza trovata si riempie prima di entrare. Vale solo per «Trova avversari». */
   private retries = 0;
@@ -119,6 +136,11 @@ class Game {
   }
   private get myTurn(): boolean {
     return !!this.room && this.room.phase === 'playing' && this.room.turn === this.room.you;
+  }
+  /** La mossa speciale c'è ancora: non è stata usata e la nave che la porta è a galla. */
+  private get canMove(): boolean {
+    const me = this.me;
+    return !!me?.move && !me.moved && me.afloat.includes(FLAGSHIP);
   }
 
   private loadStyles(): Record<Kind, StyleId> {
@@ -277,6 +299,7 @@ class Game {
 
   private receive(m: ServerMsg): void {
     if (m.t === 'sync') {
+      this.nudge(m.room, m.ev);
       this.queue.push({ msg: m, at: performance.now() });
       void this.pump();
     } else if (m.t === 'emote') this.bubble(m.by, m.id);
@@ -287,8 +310,32 @@ class Game {
     else this.failed(m.code);
   }
 
+  /** Avvisa chi non sta guardando. Si fa all'arrivo del messaggio: in una scheda nascosta le animazioni sono ferme. */
+  private nudge(next: RoomView, ev: GameEvent[]): void {
+    const turn = next.phase === 'playing' ? (next.turn ?? '') : '';
+    const mine = turn === next.you;
+    const fresh = turn !== this.lastTurn;
+    this.lastTurn = turn;
+    clearTimeout(this.hurryTimer);
+    if (mine) {
+      this.hurryTimer = window.setTimeout(() => {
+        if (!this.myTurn || this.fired) return;
+        this.notice.call('Restano 10 secondi!');
+        this.notice.buzz([90, 60, 90]);
+        sound.play('fretta');
+      }, next.msLeft - 10_000);
+      if (fresh) this.notice.call('Tocca a te!');
+    } else if (next.phase === 'lobby' && next.players.length === next.mode && ev.some((e) => e.t === 'join' && e.id !== next.you)) this.notice.call('Siete al completo!');
+    else if (fresh) this.notice.stop();
+  }
+
   private failed(code: ErrorCode): void {
     this.fired = false;
+    if (code === 'bad-move') {
+      this.arm(null);
+      this.say('Lì questa mossa non si può fare.');
+      sound.play('no');
+    }
     const gone: Partial<Record<ErrorCode, string>> = {
       'no-room': 'Questa stanza non esiste più. Creane una nuova.',
       full: 'La stanza è al completo o la partita è già iniziata.',
@@ -308,8 +355,12 @@ class Game {
   private async pump(): Promise<void> {
     if (this.busy) return;
     this.busy = true;
+    // Se arriva solo una notizia (qualcuno esce o rientra), la mossa che si stava preparando non va persa.
+    let again = this.arming;
+    const turn = this.room?.turn;
     while (this.queue.length) {
       const { msg, at } = this.queue.shift()!;
+      if (msg.room.turn !== turn || msg.ev.some((e) => e.t === 'shot' || e.t === 'move')) again = null;
       try {
         await this.apply(msg.room, msg.ev, at, document.hidden || this.queue.length > 2);
       } catch (e) {
@@ -318,16 +369,27 @@ class Game {
     }
     this.busy = false;
     this.refresh();
+    if (again) this.arm(again);
   }
 
   private async apply(next: RoomView, events: GameEvent[], at: number, hurry: boolean): Promise<void> {
     const before = this.room;
     const joined = !before;
     for (const ev of events) {
-      if (ev.t === 'shot' && before && !hurry) {
+      // Le caselle della palla incatenata si mostrano insieme alla mossa.
+      if (ev.t === 'shot' && ev.chain) continue;
+      if ((ev.t === 'shot' || ev.t === 'move') && before && !hurry) {
         this.fired = false;
         this.aim = null;
-        await this.playShot(ev, next);
+        this.disarm();
+        if (ev.t === 'shot') await this.playShot(ev, next);
+        else await this.playMove(ev, events.filter((e): e is Shot => e.t === 'shot' && !!e.chain), next);
+      } else if (ev.t === 'skip' && before && !hurry) {
+        this.say(skipText(ev.why, ev.id === next.you, ev.nick));
+        await this.stage.skip(ev.id, 'TURNO SALTATO!');
+      } else if (ev.t === 'rules' && next.host !== next.you) {
+        this.toast('Le regole sono cambiate: controllale e conferma di nuovo la flotta.');
+        sound.play('pop');
       } else if (ev.t === 'join' && ev.id !== next.you) {
         this.toast(`A bordo arriva ${ev.nick}.`);
         sound.play('pop');
@@ -338,6 +400,7 @@ class Game {
       if (!this.net.code) return;
     }
     this.fired = false;
+    this.disarm();
     this.room = next;
     this.deadline = next.msLeft ? at + next.msLeft : 0;
 
@@ -463,9 +526,45 @@ class Game {
     );
     $('room-code').textContent = room.code;
     $('share').hidden = free === 0;
+    this.renderRules();
     const btn = $<HTMLButtonElement>('ready');
     btn.classList.toggle('on', !!this.me?.ready);
     this.renderReady();
+  }
+
+  /** Le regole della stanza: chi l'ha aperta le sceglie, gli altri le leggono. */
+  private renderRules(): void {
+    const room = this.room!;
+    // Chi arriva da «Trova avversari» gioca con le regole di tutti.
+    const edit = room.host === room.you && !room.open;
+    const label = (n: number) => (n === 1 ? 'Una' : room.mode === 2 ? `${winsNeeded(n)} su ${n}` : `${winsNeeded(n)} vittorie`);
+    $('rules').hidden = !edit;
+    for (const el of $('best').querySelectorAll('input')) {
+      el.checked = Number(el.value) === room.best;
+      el.nextElementSibling!.textContent = label(Number(el.value));
+    }
+    $<HTMLInputElement>('moves-on').checked = room.moves;
+    const sets = this.seats.map((p) => p.sets);
+    const score = sets.some(Boolean) ? ` Finora: ${this.scoreText()}.` : '';
+    const best = room.best === 1 ? '' : room.mode === 2 ? `Vince chi arriva a ${winsNeeded(room.best)} partite su ${room.best}. ` : `Vince chi arriva a ${winsNeeded(room.best)} vittorie. `;
+    $('rules-text').textContent = edit ? score.trim() : `${best}${room.moves ? 'Con le mosse speciali.' : 'Senza mosse speciali.'}${score}`;
+    $('rules-text').hidden = !$('rules-text').textContent;
+
+    const move = MOVES[MOVE_OF[this.styles[FLAGSHIP]]];
+    const box = $('my-move');
+    box.hidden = !room.moves;
+    box.replaceChildren(svg(move.icon), h('p', {}, h('b', {}, move.name), ` ${move.what}`));
+  }
+
+  private setRules(): void {
+    const best = Number($('best').querySelector<HTMLInputElement>(':checked')!.value) as Best;
+    this.net.send({ t: 'rules', moves: $<HTMLInputElement>('moves-on').checked, best });
+  }
+
+  /** Partite vinte nella serie, prima le proprie. */
+  private scoreText(): string {
+    const [me, ...others] = this.seats;
+    return `tu ${me.sets}, ${others.map((p) => `${p.nick} ${p.sets}`).join(', ')}`;
   }
 
   private renderReady(): void {
@@ -496,8 +595,9 @@ class Game {
       if (mine) this.egg(egg);
     }, () => {
       const who = mine ? 'Mine' : ev.target === next.you ? 'OnMe' : 'Other';
-      this.say(line(`${ev.result}${who}`, vars));
+      this.say(ev.decoy ? `${by.nick} ha colpito la papera esca. Faccia seria, mi raccomando.` : line(`${ev.result}${who}`, vars));
     });
+    await this.playQuack(ev, vars, next);
 
     if (mine && ev.first && ev.result !== 'miss') {
       this.say(line('first'));
@@ -517,6 +617,32 @@ class Game {
     if (ev.out && next.phase === 'playing') this.toast(line('out', vars));
   }
 
+  private async playQuack(ev: Shot, vars: Record<string, string>, next: RoomView): Promise<void> {
+    if (ev.quack === undefined) return;
+    this.say(quackText(ev.by === next.you ? 'mine' : ev.target === next.you ? 'onMe' : 'other', vars));
+    await this.stage.quack(ev.target, ev.quack);
+  }
+
+  private async playMove(ev: Move, shots: Shot[], next: RoomView): Promise<void> {
+    const by = next.players.find((p) => p.id === ev.by)!;
+    const to = next.players.find((p) => p.id === ev.target) ?? by;
+    const mine = ev.by === next.you;
+    const who = mine ? 'mine' : ev.target === next.you ? 'onMe' : 'other';
+    const vars = { a: by.nick, b: to.nick };
+    $('fire').hidden = $('spin').hidden = true;
+    if (mine) this.renderMove(true);
+    if (!mine && ev.id !== 'marea') this.shout(`${MOVES[ev.id].name}!`);
+    if (ev.id !== 'catena') {
+      await this.stage.playMove(ev, by, shoutOf(ev), () => this.say(tell(ev, who, vars)));
+      return;
+    }
+    if (!mine) this.say(`${by.nick} lancia la palla incatenata…`);
+    const hits = shots.filter((s) => s.result !== 'miss').length;
+    await this.stage.playChain(ev, shots, to, () => this.say(chainText(hits, who, vars)));
+    for (const s of shots) await this.playQuack(s, vars, next);
+    if (shots.some((s) => s.out) && next.phase === 'playing') this.toast(line('out', vars));
+  }
+
   private gameOver(room: RoomView): void {
     this.stage.aimBoard = -1;
     this.stage.setAim(null);
@@ -526,15 +652,37 @@ class Game {
     this.stage.finale(win);
     sound.play(win ? 'vittoria' : 'sconfitta');
     this.shout(win ? 'Vittoria!' : 'Glu glu glu…');
-    $('end-title').textContent = win ? 'Il mare è tuo!' : 'A fondo con stile';
+    const series = room.best > 1;
+    $('end-title').textContent = series && room.champion ? (win ? 'La serie è tua!' : 'Serie persa') : win ? 'Il mare è tuo!' : 'A fondo con stile';
     $('end-text').textContent = win
       ? any(['Gli avversari chiedono un passaggio fino a riva.', 'La banda suona, i gabbiani applaudono.', 'Ti spetta la cuccetta con vista.'])
       : any([`${best.nick} vince. Le tue navi ora sono un’ottima barriera corallina.`, `${best.nick} vince. Tu però avevi le navi più belle.`]);
     setTimeout(() => void this.loadToday(), 900);
   }
 
+  private async showCard(): Promise<void> {
+    const room = this.ended;
+    const me = room?.players.find((p) => p.id === room.you);
+    if (!room || !me) return;
+    const cv = await makePostcard(room, (c, x, y) => c.drawImage(this.stage.photo(me.ships, me.afloat, ...PHOTO_SIZE), x, y));
+    const blob = await new Promise<Blob | null>((done) => cv.toBlob(done, 'image/png'));
+    if (!blob) return this.toast('La macchina fotografica è caduta in acqua. Riprova.');
+    this.card = new File([blob], 'cartolina-seasick.png', { type: 'image/png' });
+    const img = $<HTMLImageElement>('card-img');
+    URL.revokeObjectURL(img.src);
+    img.src = URL.createObjectURL(blob);
+    img.alt = describe(room);
+    $('card-share').hidden = !navigator.canShare?.({ files: [this.card] });
+    $('card-copy').hidden = !('ClipboardItem' in window);
+    $<HTMLDialogElement>('postcard').showModal();
+    sound.play('foto');
+  }
+
   private standings(): void {
     const room = this.room!;
+    if (this.ended?.match !== room.match || this.ended.code !== room.code) this.ended = room;
+    $('series').hidden = room.best === 1;
+    $('series').replaceChildren(h('b', {}, `Serie: ${this.scoreText()}.`), room.champion ? '' : ` Vince chi arriva a ${winsNeeded(room.best)}.`);
     const rows = [...room.players].sort((a, b) => a.place - b.place);
     const head = h('tr', {}, ...['', 'Mira', 'Punti', 'Stanza', 'Vinte'].map((t) => h('th', { scope: 'col' }, t)));
     $('standings').replaceChildren(head, ...rows.map((p) => {
@@ -545,7 +693,7 @@ class Game {
     const btn = $<HTMLButtonElement>('rematch');
     btn.disabled = !!this.me?.ready;
     const waiting = room.players.filter((p) => !p.ready && p.connected && p.id !== room.you).map((p) => p.nick);
-    btn.textContent = this.me?.ready ? `Aspetto ${waiting.join(' e ') || 'il via'}…` : 'Rivincita';
+    btn.textContent = this.me?.ready ? `Aspetto ${waiting.join(' e ') || 'il via'}…` : room.best === 1 ? 'Rivincita' : room.champion ? 'Nuova serie' : 'Prossima';
   }
 
   private renderCards(): void {
@@ -563,11 +711,106 @@ class Game {
         ariaLabel: `${p.nick}: ${p.afloat.length} navi a galla, ${p.points} punti. ${mine ? 'Guarda la tua flotta' : 'Guarda il suo mare'}`,
       }, svg(this.flags[p.flag]), h('span', { className: 'who' }, mine ? 'Tu' : p.nick), h('span', { className: 'pts' }, String(p.points)), pips);
       if (room.turn === p.id) btn.append(h('span', { className: 'fuse' }, h('b')));
+      if (room.best > 1) btn.append(h('span', { className: 'sets', title: `Partite vinte: ${p.sets}` }, ...Array.from({ length: winsNeeded(room.best) }, (_, i) => h('i', { className: i < p.sets ? 'on' : '' }))));
       const li = h('li', { className: cls, data: { id: p.id } }, btn);
       return li;
     }));
     this.renderPlates();
     this.renderTargets();
+    this.renderMove();
+  }
+
+  // --- mossa speciale ---------------------------------------------------------------------
+
+  private renderMove(using = false): void {
+    const btn = $('move');
+    const id = this.me?.move;
+    btn.hidden = !id || !!this.me?.out;
+    if (!id) return;
+    const spent = using || !this.canMove;
+    btn.className = this.arming ? 'armed' : spent ? 'spent' : this.myTurn ? 'ready' : '';
+    btn.replaceChildren(svg(this.arming ? '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>' : MOVES[id].icon), h('span', {}, this.arming ? 'Annulla' : MOVES[id].name));
+    btn.title = MOVES[id].what;
+    btn.ariaLabel = this.arming ? `Annulla: ${MOVES[id].name}` : `Mossa speciale: ${MOVES[id].name}${spent ? ', non più disponibile' : ''}`;
+  }
+
+  private pressMove(): void {
+    const me = this.me;
+    if (!me?.move) return;
+    const { name, what } = MOVES[me.move];
+    if (this.arming) this.arm(null);
+    else if (me.moved) this.toast(`${name}: già usata in questa partita.`);
+    else if (!this.canMove) this.toast(`${name}: affondata insieme alla nave da cinque.`);
+    else if (!this.myTurn || this.busy) this.toast(`${name}. ${what} Si usa nel proprio turno, una volta sola.`);
+    else this.arm(me.move);
+  }
+
+  private disarm(): void {
+    this.arming = null;
+    this.moving = null;
+    this.stage.shift(false);
+  }
+
+  /** Prepara la mossa speciale, oppure torna al tiro normale. */
+  private arm(id: MoveId | null): void {
+    this.disarm();
+    if (!this.myTurn || this.fired) return;
+    this.arming = id;
+    this.upright = false;
+    this.aim = null;
+    if (id === 'marea' || id === 'esca') {
+      this.stage.aimBoard = id === 'esca' ? 0 : -1;
+      this.stage.shift(id === 'marea');
+      this.stage.view('battle', 0);
+      this.renderMove();
+      this.renderAim();
+    } else this.setTarget(this.target);
+    this.say(id ? this.howTo() : this.prompt());
+  }
+
+  private howTo(): string {
+    const id = this.arming!;
+    const choose = this.foes.length > 1 && (id === 'raggio' || id === 'sonar' || id === 'catena' || id === 'abbuffata');
+    if (id === 'raggio' && choose) return `Scegli chi bloccare. Adesso è puntato su ${this.player(this.target)?.nick}.`;
+    const spin = id === 'catena' && mouse.matches ? ' Con R la giri.' : '';
+    return howText(id, { b: this.player(this.target)?.nick ?? '' }) + spin;
+  }
+
+  private spin(): void {
+    this.upright = !this.upright;
+    sound.play('gira');
+    this.renderAim();
+  }
+
+  private useMove(): void {
+    const id = this.arming;
+    const me = this.me;
+    const foe = this.player(this.target);
+    if (!id || !me || !foe || !this.myTurn || this.busy || this.fired) return;
+    const [x, y] = this.aim ?? [-1, -1];
+    const no = (text: string) => {
+      this.say(text);
+      sound.play('no');
+    };
+    if (id === 'raggio') {
+      if (foe.held) return no(`${foe.nick} salterà già il prossimo turno.`);
+    } else if (id === 'marea') {
+      if (!this.moving) return;
+    } else if (!this.aim) return;
+    else if (id === 'esca' && !decoyFits(me.ships, me.shots, x, y)) return no('Lì non galleggia: serve una casella libera del tuo mare.');
+    else if (id === 'abbuffata' && foe.shots[cellIndex(x, y)] !== '.') return no(`In ${cellName(x, y)} hai già sparato. Scegli un’altra casella.`);
+    else if (id === 'catena' && chainCells(x, y, this.upright).every((c) => foe.shots[c] !== '.')) return no('Lì hai già sparato dappertutto.');
+
+    if (id === 'marea') {
+      const { kind, x: mx, y: my, vertical } = this.moving!;
+      this.net.send({ t: 'move', kind, x: mx, y: my, vertical });
+      this.stage.shift(false);
+    } else if (id === 'esca') this.net.send({ t: 'move', x, y });
+    else if (id === 'raggio') this.net.send({ t: 'move', target: foe.id });
+    else this.net.send({ t: 'move', target: foe.id, x, y, vertical: this.upright });
+    this.fired = true;
+    $('fire').hidden = $('spin').hidden = true;
+    setTimeout(() => (this.fired = false), 4000);
   }
 
   /** Le targhette con il nome sotto ogni mare. Quando tocca a me servono anche a scegliere il bersaglio. */
@@ -613,6 +856,8 @@ class Game {
 
   private prompt(): string {
     const foes = this.foes;
+    const spare = this.room?.spare ?? 0;
+    if (spare) return `Sei ancora a tavola: puoi sbagliare ${spare === 1 ? 'un’altra volta' : `altre ${spare} volte`}.`;
     if (foes.length < 2) return `Scegli una casella nel mare di ${foes[0]?.nick}.`;
     return this.stage.row
       ? `Spara dove vuoi: nel mare di ${foes[0].nick} o in quello di ${foes[1].nick}.`
@@ -641,14 +886,22 @@ class Game {
   }
 
   private renderAim(): void {
-    this.stage.setAim(this.aim);
+    const id = this.arming;
+    const cells = !this.aim ? null : id === 'sonar' ? sonarCells(...this.aim) : id === 'catena' ? chainCells(...this.aim, this.upright) : null;
+    this.stage.setAim(this.aim, cells);
     const fire = $('fire');
-    fire.hidden = !this.aim || !this.myTurn || mouse.matches;
-    if (this.aim) fire.textContent = `Fuoco in ${cellName(...this.aim)}!`;
-    if (this.choosing) this.say(this.aim ? `${cellName(...this.aim)}, mare di ${this.player(this.target)?.nick}.` : this.prompt());
+    // Raggio e marea non hanno una casella da cliccare: il pulsante serve anche con il mouse.
+    const button = id === 'raggio' || (id === 'marea' && !!this.moving);
+    fire.hidden = !this.myTurn || this.fired || !(button || (this.aim && !mouse.matches));
+    $('spin').hidden = id !== 'catena' || !this.myTurn || mouse.matches;
+    const c = this.aim ? cellName(...this.aim) : '';
+    fire.textContent = id ? goText(id, { c, b: this.player(this.target)?.nick ?? '' }) : `Fuoco in ${c}!`;
+    if (id === 'raggio' && this.foes.length > 1) this.say(this.howTo());
+    if (this.choosing && !id) this.say(this.aim ? `${cellName(...this.aim)}, mare di ${this.player(this.target)?.nick}.` : this.prompt());
   }
 
   private shoot(cell: [number, number]): void {
+    if (this.arming) return this.useMove();
     const foe = this.player(this.target);
     if (!this.myTurn || this.busy || this.fired || !foe) return;
     if (foe.shots[cellIndex(...cell)] !== '.') {
@@ -683,12 +936,16 @@ class Game {
       const mine = this.myTurn;
       if (mine) {
         if (!this.foes.some((p) => p.id === this.target)) this.target = this.foes[0]?.id ?? '';
+        // Il commento all'ultima mossa resta: cambia solo quando comincia un turno o ci sono tiri di scorta.
+        const said = $('caption').textContent;
         this.setTarget(this.target);
+        this.say(said);
         if (!this.wasMyTurn) {
           this.shout('Tocca a te!');
           sound.play('turno');
-          this.say(this.prompt());
-        }
+          this.notice.buzz([120, 70, 120]);
+          this.say(this.prompt() + (this.canMove && !this.me!.stats.fired ? ` Hai anche una mossa speciale: ${MOVES[this.me!.move!].name}.` : ''));
+        } else if (room.spare) this.say(this.prompt());
       } else {
         this.stage.aimBoard = -1;
         this.renderAim();
@@ -769,24 +1026,25 @@ class Game {
   private stageEvents(): StageEvents {
     return {
       hover: (cell, board) => {
-        if (!this.myTurn || this.busy) return;
+        if (!this.myTurn || this.busy || this.fired) return;
         const id = this.stage.boards[board]?.playerId;
-        if (cell && id && id !== this.target) {
+        if (cell && id && id !== this.target && this.arming !== 'esca') {
           // Con un mare alla volta sullo schermo il bersaglio cambia solo con un tocco.
           if (!this.stage.row) return;
           this.setTarget(id);
         }
-        this.aim = cell;
+        this.aim = this.arming === 'raggio' ? null : cell;
         this.renderAim();
-        if (cell) sound.play('mira');
+        if (this.aim) sound.play('mira');
       },
       aim: (cell, board, confirmed) => {
         if (!this.myTurn || this.busy) return;
         const id = this.stage.boards[board]?.playerId;
-        if (id && id !== this.target) {
+        if (id && id !== this.target && this.arming !== 'esca') {
           this.setTarget(id);
           if (!this.stage.row) return;
         }
+        if (this.arming === 'raggio') return confirmed ? this.useMove() : undefined;
         const again = this.aim?.[0] === cell[0] && this.aim[1] === cell[1];
         this.aim = cell;
         this.renderAim();
@@ -798,6 +1056,10 @@ class Game {
         this.picked = picked;
         this.sendFleet(false);
         this.renderFleet();
+      },
+      shifted: (ship) => {
+        this.moving = ship;
+        this.renderAim();
       },
       denied: () => sound.play('no'),
       egg: (id) => {
@@ -865,7 +1127,15 @@ class Game {
       await navigator.clipboard.writeText(url).then(() => this.toast('Link copiato. Mandalo agli avversari.'), () => this.toast(url));
     };
 
-    $('fire').onclick = () => this.aim && this.shoot(this.aim);
+    $('fire').onclick = () => (this.arming ? this.useMove() : this.aim && this.shoot(this.aim));
+    $('spin').onclick = () => this.spin();
+    $('card').onclick = () => void this.showCard();
+    $('card-save').onclick = () => h('a', { href: $<HTMLImageElement>('card-img').src, download: this.card!.name }).click();
+    $('card-copy').onclick = () =>
+      void navigator.clipboard.write([new ClipboardItem({ 'image/png': this.card! })]).then(() => this.toast('Cartolina copiata. Incollala dove vuoi.'), () => this.toast('Qui non si può copiare: scaricala.'));
+    $('card-share').onclick = () => void navigator.share({ files: [this.card!], text: 'Battaglia navale su https://seasick.lorenzozuin.com' }).catch(() => {});
+    $('move').onclick = () => this.pressMove();
+    $('rules').onchange = () => this.setRules();
     $('rematch').onclick = () => this.net.send({ t: 'rematch' });
     $('to-port').onclick = () => {
       this.net.leave();
@@ -949,16 +1219,22 @@ class Game {
       if (e.target instanceof HTMLInputElement || document.querySelector('dialog[open]')) return;
       if (this.screen === 'lobby' && e.key.toLowerCase() === 'r') return this.stage.rotate(this.picked);
       if (!this.myTurn || this.busy) return;
+      const key = e.key.toLowerCase();
+      if (key === 'm' && this.me?.move) return this.pressMove();
+      if (e.key === 'Escape' && this.arming) return this.arm(null);
+      if (key === 'r' && this.arming === 'catena') return this.spin();
+      if (e.key === 'Enter' && document.activeElement === document.body && (this.arming === 'raggio' || this.arming === 'marea')) return this.useMove();
+      if (this.arming === 'raggio' || this.arming === 'marea') return;
       const move: Record<string, [number, number]> = { ArrowUp: [0, -1], ArrowDown: [0, 1], ArrowLeft: [-1, 0], ArrowRight: [1, 0] };
       const d = move[e.key];
       if (d) {
         e.preventDefault();
         const [x, y] = this.aim ?? [4, 4];
         // Oltre il bordo laterale si passa al mare dell'altro avversario.
-        if (this.choosing && (x + d[0] < 0 || x + d[0] >= SIZE)) this.setTarget(this.foes.find((p) => p.id !== this.target)!.id);
+        if (this.choosing && this.arming !== 'esca' && (x + d[0] < 0 || x + d[0] >= SIZE)) this.setTarget(this.foes.find((p) => p.id !== this.target)!.id);
         this.aim = [(x + d[0] + SIZE) % SIZE, (y + d[1] + SIZE) % SIZE];
         this.renderAim();
-        this.say(`Mira in ${cellName(...this.aim)}${this.choosing ? `, mare di ${this.player(this.target)?.nick}` : ''}. Invio per sparare.`);
+        this.say(`Mira in ${cellName(...this.aim)}${this.choosing && this.arming !== 'esca' ? `, mare di ${this.player(this.target)?.nick}` : ''}. Invio per ${this.arming ? 'confermare' : 'sparare'}.`);
       } else if (e.key === 'Enter' && this.aim && document.activeElement === document.body) this.shoot(this.aim);
       else if (e.key === 'Tab' && this.foes.length > 1 && document.activeElement === document.body) {
         e.preventDefault();

@@ -1,11 +1,15 @@
 import { DurableObject } from 'cloudflare:workers';
 import type {
-  ChatLine, ClientMsg, ErrorCode, GameEvent, Kind, Mode, Phase, PlayerView, RoomView, ServerMsg, Ship, Stats,
+  Best, ChatLine, ClientMsg, Echo, ErrorCode, GameEvent, Held, Kind, Lucky, Mode, MoveId, Phase, PlayerView, RoomView, ServerMsg, Ship, Stats, StyleId,
 } from '../shared/types';
 import {
   CELLS, CHAT_GAP_MS, PLACE_MS, POINTS, SHARED_EGGS, SIZE, TURN_MS,
-  FLEET, afloat, botAim, cleanChat, cleanNick, inside, isEmote, isSunk, parseFleet, randomFleet, resolveShot,
+  FLEET, afloat, cellIndex, cleanChat, cleanNick, inside, isEmote, isSunk, parseFleet, randomFleet, resolveShot, shipCells, sizeOf,
 } from '../shared/rules';
+import {
+  FEAST, FLAGSHIP, TIDE_WASH, chainCells, decoyFits, hasFlagship, moveOf, sonarCells, sonarCenter, tideFits, unmask, winsNeeded,
+} from '../shared/moves';
+import { aimAt, botMove, type Choice } from './bot';
 import { botFace, botReply } from './chatter';
 import type { Env } from './index';
 
@@ -31,6 +35,16 @@ interface Player {
   total: number;
   wins: number;
   again: boolean;
+  /** Partite vinte nella serie in corso. */
+  sets: number;
+  /** Mossa speciale già usata. */
+  used: boolean;
+  decoy: number | null;
+  /** Salterà il prossimo turno. */
+  held: Held | null;
+  /** Tiri di scorta dopo un'abbuffata. */
+  spare: number;
+  echo: Echo | null;
 }
 
 interface State {
@@ -50,10 +64,21 @@ interface State {
   winner: string | null;
   fired: number;
   emptyAt: number | null;
+  moves: boolean;
+  best: Best;
+  champion: string | null;
+  /** Chi comincia la prossima partita della serie: chi ha perso peggio l'ultima. */
+  starter: string | null;
+  lucky: Lucky | null;
 }
+
+type Shot = Extract<GameEvent, { t: 'shot' }>;
 
 /** Tempo lasciato ai client per mostrare il volo del proiettile prima che scatti il conto del turno. */
 const ANIM_MS = { miss: 3200, hit: 3600, sunk: 6000 } as const;
+const MOVE_MS: Record<MoveId, number> = { sonar: 3000, catena: 1200, esca: 0, marea: 4200, raggio: 3000, abbuffata: 1400 };
+const QUACK_MS = 2400;
+const SKIP_MS = 2000;
 const SEAT_GRACE_MS = 25_000;
 const EMPTY_MS = 3 * 60_000;
 const UNUSED_MS = 10 * 60_000;
@@ -66,6 +91,11 @@ const BOT_NICKS = ['Capitan Bullone', 'Nostromo Nando', 'Contessa Cozza', 'Mozzo
 
 const uuid = /^[0-9a-f-]{36}$/;
 const emptyShots = '.'.repeat(CELLS);
+/** Tutto quello che riparte da capo a ogni partita. */
+const fresh = () => ({
+  shots: emptyShots, out: false, place: 0, points: 0, stats: { fired: 0, hits: 0, sunk: 0 },
+  used: false, decoy: null, held: null, spare: 0, echo: null,
+});
 
 export class Room extends DurableObject<Env> {
   private s: State | null = null;
@@ -80,7 +110,14 @@ export class Room extends DurableObject<Env> {
     super(ctx, env);
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'));
     void ctx.blockConcurrencyWhile(async () => {
-      this.s = (await ctx.storage.get<State>('room')) ?? null;
+      const saved = await ctx.storage.get<State>('room');
+      // Le stanze aperte con la versione precedente finiscono con le regole che avevano.
+      this.s = saved
+        ? {
+          ...saved, moves: saved.moves ?? false, best: saved.best ?? 1, champion: saved.champion ?? null, starter: saved.starter ?? null, lucky: saved.lucky ?? null,
+          players: saved.players.map((p) => ({ ...p, sets: p.sets ?? 0, used: p.used ?? false, decoy: p.decoy ?? null, held: p.held ?? null, spare: p.spare ?? 0, echo: p.echo ?? null })),
+        }
+        : null;
       if (this.s?.phase === 'lobby') this.refit();
       // I messaggi salvati dalla versione precedente non hanno il numero.
       this.chat = ((await ctx.storage.get<ChatLine[]>('chat')) ?? []).map((l, i) => ({ ...l, n: l.n ?? i + 1 }));
@@ -94,6 +131,7 @@ export class Room extends DurableObject<Env> {
     this.s = {
       code, mode, open, again, phase: 'lobby', host: '', seq: 0, match: 0, ranked: true, players: [],
       turn: null, deadline: null, botAt: null, winner: null, fired: 0, emptyAt: Date.now() + UNUSED_MS - EMPTY_MS,
+      moves: true, best: 1, champion: null, starter: null, lucky: null,
     };
     await this.save();
     return true;
@@ -136,6 +174,10 @@ export class Room extends DurableObject<Env> {
         return this.onFleet(ws, me, msg.ships, msg.ready === true);
       case 'fire':
         return this.onFire(ws, me, msg);
+      case 'move':
+        return this.onMove(ws, me, msg);
+      case 'rules':
+        return this.onRules(me, msg);
       case 'emote':
         if (!isEmote(msg.id) || !this.allow(`e${me.id}`, 900)) return;
         this.send({ t: 'emote', by: me.id, id: msg.id });
@@ -258,10 +300,10 @@ export class Room extends DurableObject<Env> {
     const flag = [0, 1, 2].find((f) => s.players.every((p) => p.flag !== f))!;
     const p: Player = {
       id: `p${++s.seq}`, token: '', lid: '', nick: name, flag, bot, ready: bot, goneAt: null,
-      ships: randomFleet(), shots: emptyShots, out: false, place: 0, idle: 0, hitStreak: 0, missStreak: 0,
-      stats: { fired: 0, hits: 0, sunk: 0 }, points: 0, total: 0, wins: 0, again: bot,
+      ships: randomFleet(), idle: 0, hitStreak: 0, missStreak: 0, total: 0, wins: 0, again: bot, sets: 0, ...fresh(),
     };
     s.players.push(p);
+    this.newSeries();
     return p;
   }
 
@@ -306,6 +348,7 @@ export class Room extends DurableObject<Env> {
     if (s.host === id) s.host = s.players.find((q) => !q.bot)?.id ?? '';
     if (!s.players.some((q) => !q.bot)) s.emptyAt = Date.now();
     if (s.phase === 'over') this.maybeReset();
+    else this.newSeries();
     this.afterSeats();
     await this.commit([{ t: 'left', id, nick: p.nick }]);
   }
@@ -358,6 +401,27 @@ export class Room extends DurableObject<Env> {
     return this.commit(this.maybeStart() ? [{ t: 'start' }] : []);
   }
 
+  private onRules(me: Player, msg: { moves: unknown; best: unknown }): Promise<void> {
+    const s = this.s!;
+    // Chi arriva da «Trova avversari» si aspetta le regole di tutti.
+    if (s.phase !== 'lobby' || s.open || me.id !== s.host || typeof msg.moves !== 'boolean') return Promise.resolve();
+    if (msg.best !== 1 && msg.best !== 3 && msg.best !== 5) return Promise.resolve();
+    if (msg.moves === s.moves && msg.best === s.best) return Promise.resolve();
+    if (msg.best !== s.best) this.newSeries();
+    s.moves = msg.moves;
+    s.best = msg.best;
+    // Con regole diverse la flotta va confermata di nuovo.
+    for (const p of s.players) p.ready = p.bot;
+    return this.commit([{ t: 'rules' }]);
+  }
+
+  private newSeries(): void {
+    const s = this.s!;
+    s.champion = null;
+    s.starter = null;
+    for (const p of s.players) p.sets = 0;
+  }
+
   private maybeStart(): boolean {
     const s = this.s!;
     if (s.phase !== 'lobby' || s.players.length < s.mode || !s.players.every((p) => p.ready)) return false;
@@ -365,15 +429,11 @@ export class Room extends DurableObject<Env> {
     s.match++;
     s.fired = 0;
     s.winner = null;
+    s.lucky = null;
     s.ranked = s.players.every((p) => !p.bot);
-    for (const p of s.players) {
-      Object.assign(p, {
-        shots: emptyShots, out: false, place: 0, idle: 0, hitStreak: 0, missStreak: 0,
-        stats: { fired: 0, hits: 0, sunk: 0 }, points: 0, again: p.bot,
-      });
-    }
+    for (const p of s.players) Object.assign(p, { idle: 0, hitStreak: 0, missStreak: 0, again: p.bot }, fresh());
     this.afterSeats();
-    this.giveTurn(s.players[Math.floor(Math.random() * s.players.length)], 2500);
+    this.giveTurn(s.players.find((p) => p.id === s.starter) ?? s.players[Math.floor(Math.random() * s.players.length)], 2500);
     return true;
   }
 
@@ -406,10 +466,124 @@ export class Room extends DurableObject<Env> {
   }
 
   private shoot(me: Player, target: Player, x: number, y: number, auto: boolean): GameEvent[] | null {
+    const ev = this.strike(me, target, x, y, { auto });
+    return ev && [ev, ...this.advance(me, ev.result !== 'miss', this.lasts(ev))];
+  }
+
+  private lasts(ev: Shot): number {
+    return ANIM_MS[ev.result] + (ev.quack === undefined ? 0 : QUACK_MS);
+  }
+
+  // --- mosse speciali ---------------------------------------------------------
+
+  private async onMove(ws: WebSocket, me: Player, msg: Choice): Promise<void> {
     const s = this.s!;
-    const res = resolveShot(target.ships, target.shots, x, y);
+    if (s.phase !== 'playing' || s.turn !== me.id) return this.tell(ws, { t: 'error', code: 'not-your-turn' });
+    const id = moveOf(me.ships);
+    const ev = this.special(me, id, msg);
+    if (!ev) return this.tell(ws, { t: 'error', code: 'bad-move' });
+    me.idle = 0;
+    // Della papera esca gli altri non devono accorgersi in nessun modo.
+    return this.commit(ev, id === 'esca' ? me.id : undefined);
+  }
+
+  /** Gioca la mossa speciale. Null se non si può o se i dati non sono validi: in quel caso non si consuma. */
+  private special(me: Player, id: MoveId, msg: Choice): GameEvent[] | null {
+    const s = this.s!;
+    if (!s.moves || me.used || !hasFlagship(me.ships, me.shots)) return null;
+    const { x = NaN, y = NaN, vertical = false } = msg;
+    const cell = Number.isInteger(x) && Number.isInteger(y) && inside(x, y);
+    const target = s.players.find((p) => p.id === msg.target && p !== me && !p.out);
+    const done = (more: Partial<Extract<GameEvent, { t: 'move' }>> = {}): GameEvent => {
+      me.used = true;
+      // Il tempo dell'animazione non si toglie a chi deve ancora sparare.
+      if (s.deadline !== null) s.deadline += MOVE_MS[id];
+      return { t: 'move', by: me.id, id, ...more };
+    };
+
+    switch (id) {
+      case 'sonar': {
+        if (!target || !cell) return null;
+        const [cx, cy] = sonarCenter(x, y);
+        const area = sonarCells(cx, cy);
+        // La papera esca inganna anche il sonar.
+        const duck = target.decoy !== null && target.shots[target.decoy] !== 'q' && area.includes(target.decoy) ? 1 : 0;
+        const ships = duck + afloat(target.ships, target.shots).filter((q) => shipCells(q).some((c) => area.includes(c))).length;
+        me.echo = { target: target.id, x: cx, y: cy, ships };
+        return [done({ target: target.id, x: cx, y: cy, ships })];
+      }
+      case 'raggio':
+        if (!target || target.held) return null;
+        target.held = 'raggio';
+        return [done({ target: target.id })];
+      case 'esca':
+        if (!cell || !decoyFits(me.ships, me.shots, x, y)) return null;
+        me.decoy = cellIndex(x, y);
+        return [done({ x, y })];
+      case 'marea': {
+        const old = me.ships.find((q) => q.kind === msg.kind);
+        if (!old || !cell || typeof vertical !== 'boolean') return null;
+        const moved: Ship = { ...old, x, y, vertical };
+        if (!tideFits(moved, me.ships, me.shots)) return null;
+        me.ships = me.ships.map((q) => (q === old ? moved : q));
+        const under = shipCells(moved);
+        const marks = [...me.shots].flatMap((c, i) => (c === 'o' ? [{ i, first: under.includes(i) ? 1 : Math.random() }] : []));
+        const washed = new Set(marks.sort((a, b) => b.first - a.first).slice(0, TIDE_WASH).map((m) => m.i));
+        me.shots = [...me.shots].map((c, i) => (washed.has(i) ? '.' : c)).join('');
+        return [done()];
+      }
+      case 'catena': {
+        if (!target || !cell || typeof vertical !== 'boolean') return null;
+        const free = chainCells(x, y, vertical).filter((c) => target.shots[c] === '.');
+        if (!free.length) return null;
+        const ev: GameEvent[] = [done({ target: target.id, x, y, vertical })];
+        let ms = MOVE_MS.catena;
+        let hit = false;
+        for (const c of free) {
+          const shot = target.out ? null : this.strike(me, target, c % SIZE, Math.floor(c / SIZE), { chain: true, style: 'pirati' });
+          if (!shot) break;
+          ev.push(shot);
+          hit ||= shot.result !== 'miss';
+          ms += this.lasts(shot) / (shot.result === 'sunk' ? 1 : 2);
+        }
+        return [...ev, ...this.advance(me, hit, ms)];
+      }
+      case 'abbuffata': {
+        if (!target || !cell || target.shots[cellIndex(x, y)] !== '.') return null;
+        const move = done({ target: target.id });
+        const shot = this.strike(me, target, x, y, { style: 'buffet' })!;
+        const hit = shot.result !== 'miss';
+        if (hit) me.spare = FEAST;
+        return [move, shot, ...this.advance(me, hit, MOVE_MS.abbuffata + this.lasts(shot))];
+      }
+    }
+  }
+
+  /** Tiene il centro più improbabile, da raccontare a fine partita. Vale solo se non c'erano indizi. */
+  private luck(me: Player, target: Player, x: number, y: number, before: string, ship: Ship): void {
+    const near = [[1, 0], [-1, 0], [0, 1], [0, -1]].some(([dx, dy]) => inside(x + dx, y + dy) && before[cellIndex(x + dx, y + dy)] === 'x');
+    const heard = me.echo?.target === target.id && sonarCells(me.echo.x, me.echo.y).includes(cellIndex(x, y));
+    if (near || heard) return;
+    const small = sizeOf(ship.kind) === 1;
+    const wanted = target.ships.filter((q) => !small || sizeOf(q.kind) === 1).flatMap(shipCells).filter((c) => before[c] === '.').length;
+    const odds = Math.round([...before].filter((c) => c === '.').length / wanted);
+    const s = this.s!;
+    if (odds > (s.lucky?.odds ?? 0)) s.lucky = { by: me.nick, to: target.nick, x, y, kind: ship.kind, style: ship.style, odds };
+  }
+
+  /** Un colpo in una casella: aggiorna mappa, statistiche e punti, ma non il turno. */
+  private strike(me: Player, target: Player, x: number, y: number, o: { auto?: boolean; chain?: boolean; style?: StyleId }): Shot | null {
+    const s = this.s!;
+    const before = target.shots;
+    const at = cellIndex(x, y);
+    const decoy = target.decoy === at && before[at] === '.';
+    const res = decoy
+      ? { shots: before.slice(0, at) + 'x' + before.slice(at + 1), result: 'hit' as const, ship: undefined }
+      : resolveShot(target.ships, before, x, y);
     if (!res) return null;
     target.shots = res.shots;
+    const struck = decoy ? undefined : target.ships.find((q) => shipCells(q).includes(at));
+    if (struck) this.luck(me, target, x, y, before, struck);
 
     const hit = res.result !== 'miss';
     s.fired++;
@@ -428,20 +602,27 @@ export class Room extends DurableObject<Env> {
     const guns = afloat(me.ships, me.shots);
     const gun = guns[Math.floor(Math.random() * guns.length)];
     const out = afloat(target.ships, target.shots).length === 0;
-    const ev: GameEvent = {
+    const caught = unmask(target.shots, target.decoy);
+    if (caught) target.shots = caught;
+    // Chi ha dato la caccia a una papera ride così tanto che salta il prossimo turno.
+    if (caught && !out) me.held = 'esca';
+    if (out) this.eliminate(target);
+    return {
       t: 'shot', by: me.id, target: target.id, x, y, result: res.result,
-      from: gun.kind, style: gun.style, hitStreak: me.hitStreak, missStreak: me.missStreak,
+      from: o.style ? FLAGSHIP : gun.kind, style: o.style ?? gun.style, hitStreak: me.hitStreak, missStreak: me.missStreak,
       ...(res.ship && { kind: res.ship.kind }),
-      ...(auto && { auto }),
+      ...(o.auto && { auto: true }),
+      ...(o.chain && { chain: true }),
+      ...(decoy && { decoy }),
+      ...(caught && { quack: target.decoy! }),
       ...(out && { out }),
       ...(s.fired === 1 && { first: true }),
     };
-    if (out) this.eliminate(target);
-    return [ev, ...this.advance(me, hit, ANIM_MS[res.result])];
   }
 
   private eliminate(p: Player): void {
     p.out = true;
+    p.held = null;
     p.place = this.s!.players.filter((q) => !q.out).length + 1;
   }
 
@@ -459,19 +640,29 @@ export class Room extends DurableObject<Env> {
     const s = this.s!;
     const alive = s.players.filter((p) => !p.out);
     if (alive.length === 1) return this.finish(alive[0]);
-    if (hit && s.again && !from.out) {
+    const free = hit && s.again;
+    if (!from.out && (free || from.spare > 0)) {
+      if (!free) from.spare--;
       this.giveTurn(from, animMs);
       return [];
     }
+    from.spare = 0;
+    const ev: GameEvent[] = [];
     const start = s.players.indexOf(from);
-    for (let i = 1; i <= s.players.length; i++) {
+    // Due giri: se tutti devono saltare un turno, al secondo passaggio qualcuno gioca.
+    for (let i = 1; i <= s.players.length * 2; i++) {
       const next = s.players[(start + i) % s.players.length];
-      if (!next.out) {
-        this.giveTurn(next, animMs);
-        break;
+      if (next.out) continue;
+      if (next.held) {
+        ev.push({ t: 'skip', id: next.id, nick: next.nick, why: next.held });
+        next.held = null;
+        animMs += SKIP_MS;
+        continue;
       }
+      this.giveTurn(next, animMs);
+      break;
     }
-    return [];
+    return ev;
   }
 
   private finish(winner: Player): GameEvent[] {
@@ -490,6 +681,9 @@ export class Room extends DurableObject<Env> {
       if (s.mode === 3 && second && second.goneAt === null) second.points += POINTS.second3;
     }
     winner.wins++;
+    winner.sets++;
+    if (winner.sets >= winsNeeded(s.best)) s.champion = winner.id;
+    s.starter = s.players.reduce((a, b) => (b.place > a.place ? b : a)).id;
     for (const p of s.players) p.total += p.points;
     if (s.ranked && fought) {
       const entries = s.players
@@ -509,14 +703,10 @@ export class Room extends DurableObject<Env> {
     s.phase = 'lobby';
     s.winner = null;
     s.deadline = null;
+    s.lucky = null;
     if (!s.players.some((p) => p.id === s.host)) s.host = here[0].id;
-    for (const p of s.players) {
-      Object.assign(p, {
-        ready: p.bot, shots: emptyShots, out: false, place: 0, points: 0, again: p.bot,
-        stats: { fired: 0, hits: 0, sunk: 0 },
-        ships: p.bot ? randomFleet() : p.ships,
-      });
-    }
+    if (s.champion || s.players.length < s.mode) this.newSeries();
+    for (const p of s.players) Object.assign(p, { ready: p.bot, again: p.bot, ships: p.bot ? randomFleet() : p.ships }, fresh());
     this.refit();
     this.afterSeats();
   }
@@ -546,6 +736,7 @@ export class Room extends DurableObject<Env> {
         ev.push({ t: 'left', id: g.id, nick: g.nick });
       }
       if (ghosts.length) {
+        if (s.phase === 'lobby') this.newSeries();
         if (!s.players.some((p) => p.id === s.host)) s.host = s.players.find((p) => !p.bot)?.id ?? '';
         this.maybeReset();
         this.afterSeats();
@@ -555,7 +746,7 @@ export class Room extends DurableObject<Env> {
         if (this.maybeStart()) ev.push({ t: 'start' });
       }
     } else if (s.botAt !== null && now >= s.botAt) {
-      ev.push(...this.playFor(s.players.find((p) => p.id === s.turn)!, false));
+      ev.push(...this.playBot(s.players.find((p) => p.id === s.turn)!));
     } else if (s.deadline !== null && now >= s.deadline) {
       const p = s.players.find((q) => q.id === s.turn)!;
       p.idle++;
@@ -563,6 +754,22 @@ export class Room extends DurableObject<Env> {
       else ev.push(...this.playFor(p, true));
     }
     await this.commit(ev);
+  }
+
+  private playBot(p: Player): GameEvent[] {
+    const s = this.s!;
+    const see = (q: Player) => ({ id: q.id, ships: q.ships, shots: q.shots, held: q.held });
+    if (s.moves && !p.used && hasFlagship(p.ships, p.shots)) {
+      const id = moveOf(p.ships);
+      const choice = botMove(id, { ...see(p), fired: p.stats.fired, echo: p.echo }, s.players.filter((q) => q !== p && !q.out).map(see));
+      const ev = choice && this.special(p, id, choice);
+      // La papera esca si mette in silenzio; dopo le altre mosse che non sparano il bot aspetta la fine dell'animazione.
+      if (ev && id !== 'esca') {
+        if (id !== 'catena' && id !== 'abbuffata') s.botAt = Date.now() + MOVE_MS[id] + 900 + Math.random() * 900;
+        return ev;
+      }
+    }
+    return this.playFor(p, false);
   }
 
   /** Tiro del bot, oppure tiro a caso per chi ha lasciato scadere il tempo. */
@@ -576,19 +783,27 @@ export class Room extends DurableObject<Env> {
       const free = [...foe.shots].flatMap((c, i) => (c === '.' ? [i] : []));
       at = free[Math.floor(Math.random() * free.length)];
     } else {
-      at = botAim(foe.shots, afloat(foe.ships, foe.shots).map((q) => q.kind));
+      at = aimAt(foe, p.echo);
     }
     return this.shoot(p, foe, at % SIZE, Math.floor(at / SIZE), auto) ?? [];
   }
 
   // --- stato e messaggi -----------------------------------------------------
 
-  private async commit(ev: GameEvent[]): Promise<void> {
+  /** Salva e manda lo stato a tutti, oppure a una persona sola. */
+  private async commit(ev: GameEvent[], only?: string): Promise<void> {
     await this.save();
     for (const ws of this.ctx.getWebSockets()) {
       const id = this.idOf(ws);
-      if (id) this.tell(ws, { t: 'sync', room: this.view(id), ev });
+      if (id && (!only || id === only)) this.tell(ws, { t: 'sync', room: this.view(id), ev: ev.map((e) => this.cut(e, id)) });
     }
+  }
+
+  /** Toglie da un evento quello che chi lo riceve non deve sapere. */
+  private cut(e: GameEvent, id: string): GameEvent {
+    if (e.t === 'move' && e.by !== id && e.ships !== undefined) return { ...e, ships: undefined };
+    if (e.t === 'shot' && e.target !== id && e.decoy) return { ...e, decoy: undefined };
+    return e;
   }
 
   private async save(): Promise<void> {
@@ -609,17 +824,27 @@ export class Room extends DurableObject<Env> {
   /** La stanza vista da un giocatore: le navi avversarie a galla non escono mai dal server. */
   private view(you: string): RoomView {
     const s = this.s!;
-    const players = s.players.map((p): PlayerView => ({
-      id: p.id, nick: p.nick, flag: p.flag, bot: p.bot, connected: p.bot || p.goneAt === null,
-      ready: s.phase === 'over' ? p.again : p.ready,
-      out: p.out, shots: p.shots, afloat: afloat(p.ships, p.shots).map((q): Kind => q.kind),
-      ships: p.id === you || s.phase === 'over' ? p.ships : p.ships.filter((q) => isSunk(q, p.shots)),
-      stats: p.stats, points: p.points, total: p.total, wins: p.wins, place: p.place,
-    }));
+    const over = s.phase === 'over';
+    const players = s.players.map((p): PlayerView => {
+      const id = s.moves ? moveOf(p.ships) : null;
+      // Chi ha messo in acqua una papera non lo dice a nessuno, finché qualcuno non la scopre.
+      const known = p.used && (id !== 'esca' || p.shots.includes('q'));
+      const own = p.id === you || over;
+      return {
+        id: p.id, nick: p.nick, flag: p.flag, bot: p.bot, connected: p.bot || p.goneAt === null,
+        ready: s.phase === 'over' ? p.again : p.ready,
+        out: p.out, shots: p.shots, afloat: afloat(p.ships, p.shots).map((q): Kind => q.kind),
+        ships: p.id === you || s.phase === 'over' ? p.ships : p.ships.filter((q) => isSunk(q, p.shots)),
+        stats: p.stats, points: p.points, total: p.total, wins: p.wins, place: p.place, sets: p.sets,
+        move: own || known ? id : null, moved: own ? p.used : known, held: p.held, decoy: own ? p.decoy : null,
+      };
+    });
     return {
       code: s.code, mode: s.mode, open: s.open, again: s.again, phase: s.phase, you, host: s.host, players,
       turn: s.turn, msLeft: s.deadline === null ? 0 : Math.max(0, s.deadline - Date.now()),
       winner: s.winner, match: s.match, ranked: s.ranked && s.players.every((p) => !p.bot),
+      moves: s.moves, best: s.best, champion: s.champion, spare: s.players.find((p) => p.id === s.turn)?.spare ?? 0,
+      echo: s.players.find((p) => p.id === you)?.echo ?? null, lucky: over ? s.lucky : null,
     };
   }
 

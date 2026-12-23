@@ -64,7 +64,7 @@ class Client {
       if (fn(this)) return true;
       await sleep(15);
     }
-    check(`attesa: ${what}`, false, JSON.stringify(this.room)?.slice(0, 300));
+    check(`attesa: ${what}`, false, JSON.stringify({ errori: this.errors, chiusa: this.closed, ...this.room, players: this.room?.players.map((p) => p.nick) }));
     return false;
   }
 }
@@ -213,7 +213,7 @@ async function chat() {
   await new Promise((r) => (out.ws.onopen = r));
   out.send({ t: 'chat', text: 'mi senti?' });
   a.send({ t: 'chat', text: '  Ciao <b>mare</b>\n' });
-  await b.until(() => b.chat.length === 1, 'primo messaggio');
+  await Promise.all([a, b].map((c) => c.until(() => c.chat.length === 1, 'primo messaggio')));
   check('messaggio ripulito e consegnato a entrambi', a.chat[0]?.text === 'Ciao <b>mare</b>' && b.chat[0]?.nick === 'Loquace');
   a.send({ t: 'chat', text: 'troppo presto' });
   b.send({ t: 'chat', text: 'x'.repeat(400) });
@@ -292,6 +292,95 @@ async function bots() {
   check('stanza inesistente', ghost.errors[0] === 'no-room');
 }
 
+/** Due giocatori con la nave da cinque dello stile richiesto: decide la mossa speciale. */
+async function duel(a, b) {
+  const { code } = await post('/api/rooms', { mode: 2 });
+  const cs = [new Client(`Mossa ${a}`), new Client(`Mossa ${b}`)];
+  for (const c of cs) await c.connect(code);
+  await Promise.all(cs.map((c) => c.until(() => c.room?.players.length === 2, 'stanza piena')));
+  cs[1].send({ t: 'rules', moves: false, best: 3 });
+  cs[0].send({ t: 'rules', moves: true, best: 3 });
+  await cs[1].until(() => cs[1].room.best === 3, 'regole');
+  check(`${a}: le regole le sceglie solo chi ha aperto la stanza`, cs[1].room.moves === true);
+  [a, b].forEach((style, i) => cs[i].send({ t: 'fleet', ready: true, ships: fleet().map((s) => (s.kind === 'ammiraglia' ? { ...s, style } : s)) }));
+  await Promise.all(cs.map((c) => c.until(() => c.room.phase === 'playing', 'inizio')));
+  const act = async (c, m) => {
+    const seen = cs.map((q) => q.events.length);
+    c.send(m);
+    await Promise.all(cs.map((q, i) => q.until(() => q.events.length > seen[i], `esito di ${m.t}`)));
+    return cs.map((q, i) => q.events.slice(seen[i]));
+  };
+  const miss = (c) => {
+    const foe = cs.find((q) => q !== c).room.you;
+    const at = c.room.players.find((p) => p.id === foe).shots.lastIndexOf('.');
+    return act(c, { t: 'fire', target: foe, x: at % 10, y: Math.floor(at / 10) });
+  };
+  const turn = (c) => c.room.turn === c.room.you;
+  // Si abbandona, non si chiude e basta: altrimenti il server continua da solo e la partita finisce in classifica.
+  const end = async () => {
+    for (const c of cs) check(`${c.nick}: niente di segreto al browser`, !c.leaks);
+    cs[0].send({ t: 'leave' });
+    await cs[1].until(() => cs[1].room.phase === 'over', 'fine per abbandono');
+    cs[1].send({ t: 'leave' });
+  };
+  // Tocca prima al primo: se il server ha scelto l'altro, quello spara in acqua.
+  if (!turn(cs[0])) await miss(cs[1]);
+  return { a: cs[0], b: cs[1], act, miss, turn, end };
+}
+
+/** Le sei mosse speciali, con meno di dieci tiri per partita: così si possono provare anche sul sito vero. */
+async function moves() {
+  const one = async () => {
+    const { a, b, act, miss, turn, end } = await duel('marina', 'galattica');
+    const [mine, theirs] = await act(a, { t: 'move', target: b.room.you, x: 1, y: 1 });
+    check('sonar: tre navi nel quadrato, l’altro non legge la risposta', mine[0].ships === 3 && theirs[0].ships === undefined && turn(a), JSON.stringify([mine, theirs]));
+    a.send({ t: 'move', target: b.room.you, x: 5, y: 5 });
+    await a.until(() => a.errors.includes('bad-move'), 'seconda mossa');
+    check('una mossa sola per partita', true);
+    await miss(a);
+    await act(b, { t: 'move', target: a.room.you });
+    const [seen] = await miss(b);
+    check('raggio: l’avversario salta il turno', seen.some((e) => e.t === 'skip' && e.id === a.room.you) && turn(b), JSON.stringify(seen));
+    await end();
+  };
+  const two = async () => {
+    const { a, b, act, miss, turn, end } = await duel('pirati', 'paperelle');
+    const [chain] = await act(a, { t: 'move', target: b.room.you, x: 1, y: 0, vertical: false });
+    check('catena: tre caselle a segno e tocca ancora', chain.filter((e) => e.t === 'shot' && e.chain && e.result === 'hit').length === 3 && turn(a), JSON.stringify(chain));
+    await miss(a);
+    let told = 0;
+    a.onsync = () => told++;
+    b.send({ t: 'move', x: 8, y: 7 });
+    await b.until(() => b.me.decoy === 78, 'papera in acqua');
+    await sleep(300);
+    a.onsync = null;
+    check('esca: chi gioca contro non sa che c’è', !told && !JSON.stringify(a.room).includes('"decoy":78') && a.room.players.every((p) => p.id === a.room.you || !p.move));
+    await miss(b);
+    const [hunter, owner] = await act(a, { t: 'fire', target: b.room.you, x: 8, y: 7 });
+    check('esca: sembra una nave colpita', hunter[0].result === 'hit' && hunter[0].decoy === undefined && owner[0].decoy === true && turn(a), JSON.stringify([hunter, owner]));
+    await end();
+  };
+  const three = async () => {
+    const { a, b, act, miss, turn, end } = await duel('serenissima', 'buffet');
+    await miss(a);
+    await miss(b);
+    const before = b.room.players.find((p) => p.id === a.room.you).shots;
+    const [, seen] = await act(a, { t: 'move', kind: 'motovedetta', x: 6, y: 8, vertical: false });
+    const after = b.room.players.find((p) => p.id === a.room.you).shots;
+    check('marea: nave spostata e segni cancellati', a.me.ships.some((s) => s.kind === 'motovedetta' && s.x === 6 && s.y === 8) && before.includes('o') && !after.includes('o') && turn(a), `${before} ${after}`);
+    check('marea: l’altro non sa quale nave né dove', seen[0].x === undefined && !JSON.stringify(seen).includes('motovedetta'), JSON.stringify(seen));
+    await miss(a);
+    await act(b, { t: 'move', target: a.room.you, x: 0, y: 0 });
+    await miss(b);
+    await miss(b);
+    check('abbuffata: due tiri a vuoto senza perdere il turno', turn(b) && b.room.spare === 0, String(b.room.spare));
+    await miss(b);
+    check('abbuffata: poi il turno passa', turn(a));
+    await end();
+  };
+  await Promise.all([one(), two(), three()]);
+}
+
 // Le parti non dipendono l'una dall'altra: girano insieme. Il secondo argomento ne sceglie alcune, per esempio «folla,bot».
 const PARTS = {
   '1v1': () => match(2),
@@ -304,6 +393,7 @@ const PARTS = {
   bot: bots,
   raffica: flood,
   chat,
+  mosse: moves,
 };
 const chosen = process.argv[3]?.split(',') ?? Object.keys(PARTS);
 await Promise.all(chosen.map((name) => part.run(name, PARTS[name])));

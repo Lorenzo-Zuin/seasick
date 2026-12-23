@@ -133,7 +133,8 @@ class Sound {
   }
 
   play(id: string, power = 1): void {
-    if (!this.ctx || !this.on || document.hidden) return;
+    // La campana serve proprio a chi sta guardando altrove.
+    if (!this.ctx || !this.on || (document.hidden && id !== 'campana')) return;
     const r = 0.92 + Math.random() * 0.16;
     switch (id) {
       case 'click': return this.tone({ f: 640 * r, to: 880, d: 0.07, v: 0.12, type: 'triangle' });
@@ -182,6 +183,20 @@ class Sound {
       case 'applausi': return void Array.from({ length: 120 }, () => this.hiss({ f: 1300 + Math.random() * 900, at: Math.random() * 3.6, d: 0.05, v: 0.17, q: 1.4 }));
       case 'russare': return void [0, 1.5].forEach((at) => (this.hiss({ f: 190, to: 320, at, d: 0.7, v: 0.3, q: 4 }), this.tone({ f: 900, to: 500, at: at + 0.8, d: 0.45, v: 0.06 })));
       case 'disco': return this.disco();
+      case 'campana': return void [0, 0.28].forEach((at) => [1, 2.76, 5.4].forEach((k, i) => this.tone({ f: 880 * k, at, d: 1.3 / (i + 1), v: 0.22 / (i + 1) })));
+      case 'foto': return void (this.hiss({ f: 3800, to: 1500, d: 0.06, v: 0.5, q: 1.2 }), this.hiss({ f: 2600, to: 900, at: 0.13, d: 0.08, v: 0.4, q: 1.2 }));
+      case 'fretta': return void [0, 0.5, 1].forEach((at) => (this.tone({ f: 1250, at, d: 0.05, v: 0.13, type: 'square' }), this.tone({ f: 900, at: at + 0.25, d: 0.05, v: 0.1, type: 'square' })));
+      case 'sonar': return void [0, 0.16, 0.32].forEach((at, i) => this.tone({ f: 1480, to: 1420, at, d: 0.5, v: 0.17 / (i * 2.2 + 1) }));
+      case 'catena':
+        for (let i = 0; i < 11; i++) this.tone({ f: 2100 + Math.random() * 1700, at: i * 0.085, d: 0.06, v: 0.07, type: 'square' });
+        return this.hiss({ f: 500, to: 120, d: 0.3, v: 0.5, type: 'lowpass' });
+      case 'marea':
+        this.tone({ f: 220, to: 560, d: 0.9, v: 0.14, type: 'triangle' });
+        this.tone({ f: 560, to: 220, at: 0.8, d: 0.9, v: 0.14, type: 'triangle' });
+        return this.hiss({ f: 260, to: 900, at: 0.3, d: 2.6, v: 0.4, q: 0.5 });
+      case 'gnam': return void [0, 0.19, 0.38, 0.62].forEach((at) => (this.hiss({ f: 2300, to: 700, at, d: 0.11, v: 0.45, q: 1.6 }), this.tone({ f: 190, to: 90, at, d: 0.1, v: 0.25 })));
+      case 'papera': return void [0, 0.18, 0.36, 0.62, 0.74, 0.86].forEach((at, i) => this.quack(at, 0.24, i > 2 ? 1.5 : 1));
+      case 'salta': return void [0, 0.16, 0.32].forEach((at, i) => this.tone({ f: 260 - i * 40, to: 620 - i * 120, at, d: 0.16, v: 0.2, type: 'triangle' }));
     }
     if (!id.startsWith('lancio-')) return;
     switch (id.slice(7)) {

@@ -5,6 +5,8 @@ export type Kind =
   | 'ammiraglia' | 'corazzata' | 'incrociatore' | 'sottomarino' | 'fregata'
   | 'motovedetta' | 'rimorchiatore' | 'scialuppa' | 'canotto';
 export type StyleId = 'marina' | 'pirati' | 'paperelle' | 'serenissima' | 'galattica' | 'buffet';
+/** Mossa speciale: una per partita, decisa dallo stile della nave da cinque. */
+export type MoveId = 'sonar' | 'catena' | 'esca' | 'marea' | 'raggio' | 'abbuffata';
 
 export interface Ship {
   kind: Kind;
@@ -16,6 +18,9 @@ export interface Ship {
 }
 
 export type ShotResult = 'miss' | 'hit' | 'sunk';
+
+/** Perché si salta un turno: il raggio traente, oppure la caccia a una papera esca. */
+export type Held = 'raggio' | 'esca';
 
 export type GameEvent =
   | {
@@ -37,7 +42,27 @@ export type GameEvent =
       hitStreak: number;
       missStreak: number;
       first?: boolean;
+      /** Una delle caselle della palla incatenata: si mostrano tutte insieme. */
+      chain?: boolean;
+      /** Era la papera esca. Lo sa solo chi l'ha messa in acqua. */
+      decoy?: boolean;
+      /** Casella della papera scoperta con questo tiro. */
+      quack?: number;
     }
+  | {
+      t: 'move';
+      by: string;
+      id: MoveId;
+      target?: string;
+      x?: number;
+      y?: number;
+      vertical?: boolean;
+      /** Navi sentite dal sonar. Lo sa solo chi l'ha usato. */
+      ships?: number;
+    }
+  | { t: 'skip'; id: string; nick: string; why: Held }
+  /** Chi ha aperto la stanza ha cambiato le regole. */
+  | { t: 'rules' }
   | { t: 'join' | 'left' | 'away' | 'back' | 'desert'; id: string; nick: string }
   | { t: 'start' }
   | { t: 'over'; winner: string };
@@ -48,6 +73,29 @@ export interface Stats {
   sunk: number;
 }
 
+/** Vittorie necessarie: (best + 1) / 2. */
+export type Best = 1 | 3 | 5;
+
+/** Risposta del sonar: quante navi ci sono nel quadrato di tre caselle per lato attorno a x, y. */
+export interface Echo {
+  target: string;
+  x: number;
+  y: number;
+  ships: number;
+}
+
+/** Il centro più improbabile della partita. */
+export interface Lucky {
+  by: string;
+  to: string;
+  x: number;
+  y: number;
+  kind: Kind;
+  style: StyleId;
+  /** Una probabilità su… */
+  odds: number;
+}
+
 export interface PlayerView {
   id: string;
   nick: string;
@@ -56,7 +104,7 @@ export interface PlayerView {
   connected: boolean;
   ready: boolean;
   out: boolean;
-  /** 100 caratteri: '.' ignoto, 'o' acqua, 'x' colpito, '#' affondato. */
+  /** 100 caratteri: '.' ignoto, 'o' acqua, 'x' colpito, '#' affondato, 'q' papera esca scoperta. */
   shots: string;
   afloat: Kind[];
   /** Le proprie navi, oppure quelle affondate degli altri; tutte a fine partita. */
@@ -66,6 +114,15 @@ export interface PlayerView {
   total: number;
   wins: number;
   place: number;
+  /** Partite vinte in questa serie. */
+  sets: number;
+  /** Mossa speciale: la propria, oppure quella di un altro dopo che l'ha usata davanti a tutti. */
+  move: MoveId | null;
+  moved: boolean;
+  /** Salterà il prossimo turno. */
+  held: Held | null;
+  /** Casella della propria papera esca; a fine partita anche quella degli altri. */
+  decoy: number | null;
 }
 
 export interface RoomView {
@@ -84,6 +141,15 @@ export interface RoomView {
   match: number;
   /** La partita vale per la classifica del giorno (nessun bot). */
   ranked: boolean;
+  /** Si gioca con le mosse speciali. */
+  moves: boolean;
+  best: Best;
+  /** Chi ha vinto la serie. */
+  champion: string | null;
+  /** Tiri di scorta rimasti a chi sta giocando, dopo un'abbuffata. */
+  spare: number;
+  echo: Echo | null;
+  lucky: Lucky | null;
 }
 
 /** Un messaggio della stanza. Il nome resta scritto anche se poi chi l'ha mandato se ne va. */
@@ -110,6 +176,9 @@ export type ClientMsg =
   | { t: 'join'; token: string; lid: string; nick: string }
   | { t: 'fleet'; ships: Ship[]; ready: boolean }
   | { t: 'fire'; target: string; x: number; y: number }
+  /** La mossa la decide la nave da cinque; servono solo i dati che riguardano quella. */
+  | { t: 'move'; target?: string; x?: number; y?: number; vertical?: boolean; kind?: Kind }
+  | { t: 'rules'; moves: boolean; best: Best }
   | { t: 'emote'; id: string }
   | { t: 'egg'; id: string }
   | { t: 'chat'; text: string }
@@ -130,7 +199,7 @@ export type ServerMsg =
   | { t: 'chatlog'; lines: ChatLine[] }
   | { t: 'error'; code: ErrorCode };
 
-export type ErrorCode = 'no-room' | 'full' | 'bad-fleet' | 'not-your-turn' | 'bad-shot' | 'replaced';
+export type ErrorCode = 'no-room' | 'full' | 'bad-fleet' | 'not-your-turn' | 'bad-shot' | 'bad-move' | 'replaced';
 
 export interface ScoreRow {
   nick: string;

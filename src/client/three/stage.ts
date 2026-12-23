@@ -1,11 +1,12 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
-import type { GameEvent, Kind, PlayerView, RoomView, Ship, StyleId } from '../../shared/types';
+import type { Echo, GameEvent, Kind, PlayerView, RoomView, Ship, StyleId } from '../../shared/types';
 import { cellName, fits, overlaps, randomFleet, shipCells, sizeOf } from '../../shared/rules';
+import { chainCells, sonarCells, tideFits, untouched } from '../../shared/moves';
 import { Ambient } from './ambient';
 import { Board } from './board';
 import { Fx, pick, rnd, type Shell } from './fx';
-import { dispose, ease, setDetail } from './kit';
+import { canvasTexture, dispose, ease, setDetail } from './kit';
 import { Ocean } from './ocean';
 import { ShipModel } from './ships';
 import { Sky, hourNow, type Hour } from './sky';
@@ -16,6 +17,7 @@ export type ViewName = 'home' | 'place' | 'battle' | 'focus' | 'end';
 /** Distanza tra i centri di due mari affiancati. */
 const GAP = 12.8;
 type Shot = Extract<GameEvent, { t: 'shot' }>;
+type Move = Extract<GameEvent, { t: 'move' }>;
 
 export interface Pads {
   top: number;
@@ -30,6 +32,8 @@ export interface StageEvents {
   /** Casella scelta. confirmed = clic del mouse, false = primo tocco su schermo. */
   aim(cell: [number, number], board: number, confirmed: boolean): void;
   fleet(ships: Ship[], picked: Kind): void;
+  /** Con l'acqua alta: la nave spostata, ancora da confermare. */
+  shifted(ship: Ship): void;
   denied(): void;
   egg(id: string): void;
   tickle(count: number): void;
@@ -73,6 +77,8 @@ export class Stage {
   /** Indice della griglia su cui si può sparare adesso, -1 se non tocca a noi. */
   aimBoard = -1;
   placing = false;
+  /** Acqua alta: si sposta una nave intera a partita in corso. */
+  private shifting: Ship[] | null = null;
   santa = false;
   private pads: Pads = { top: 0, right: 0, bottom: 0, left: 0 };
   private parade: ShipModel[] = [];
@@ -205,9 +211,13 @@ export class Stage {
       if (i === 0 && room.phase === 'lobby') {
         this.boards[0].playerId = p.id;
         if (this.boards[0].shots !== p.shots) this.boards[0].clear();
-      } else this.boards[i].sync(p, this.santa);
+      } else {
+        if (i === 0) this.shifting = null;
+        this.boards[i].sync(p, this.santa);
+      }
       this.boards[i].show(i === 0 || room.phase !== 'lobby');
     });
+    this.setEcho(room.phase === 'playing' ? room.echo : null);
     const unlucky = order.findIndex((p) => /fantozzi/i.test(p.nick));
     const want = unlucky >= 0 ? this.boards[unlucky] : null;
     if (want?.playerId !== this.rainOn) {
@@ -216,6 +226,44 @@ export class Stage {
     }
   }
   private rainOn: string | undefined;
+
+  private badge: THREE.Sprite | null = null;
+  private echoKey = '';
+  /** Il quadrato del sonar resta segnato, con il numero di navi sentite. */
+  private setEcho(e: Echo | null): void {
+    const b = e && this.boardOf(e.target);
+    const key = e && b ? `${b.index} ${e.x} ${e.y} ${e.ships}` : '';
+    if (key === this.echoKey) return;
+    this.echoKey = key;
+    if (this.badge) {
+      this.badge.material.map?.dispose();
+      this.badge.material.dispose();
+      this.badge.removeFromParent();
+      this.badge = null;
+    }
+    this.ocean.echo(b?.index ?? -1, e && b ? sonarCells(e.x, e.y) : null, !!e?.ships);
+    if (!e || !b) return;
+    const map = canvasTexture(128, 128, (c) => {
+      c.beginPath();
+      c.arc(64, 64, 56, 0, Math.PI * 2);
+      c.fillStyle = e.ships ? '#6bff8c' : '#dbe7ee';
+      c.fill();
+      c.lineWidth = 9;
+      c.strokeStyle = '#0a3350';
+      c.stroke();
+      c.fillStyle = '#0a3350';
+      c.font = '800 78px "Gabarito Variable"';
+      c.textAlign = 'center';
+      c.textBaseline = 'middle';
+      c.fillText(String(e.ships), 64, 70);
+    });
+    this.badge = new THREE.Sprite(new THREE.SpriteMaterial({ map, transparent: true, depthTest: false }));
+    this.badge.scale.setScalar(0.72);
+    this.badge.renderOrder = 15;
+    // Sull'angolo del quadrato, così non copre il centro di nessuna casella.
+    this.badge.position.set(e.x - 1 - 5, 0.35, e.y - 1 - 5);
+    b.group.add(this.badge);
+  }
 
   /** Flotta in preparazione sulla propria griglia. */
   setFleet(ships: Ship[]): void {
@@ -428,13 +476,17 @@ export class Stage {
       this.aimRay(e);
       this.down = { x: e.clientX, y: e.clientY, at: performance.now(), orbit: false, turn: e.button === 2, touch: e.pointerType !== 'mouse' };
       c.setPointerCapture(e.pointerId);
-      if (!this.placing || !this.mine) return;
+      if ((!this.placing && !this.shifting) || !this.mine) return;
       const b = this.mine;
       const p = this.onWater();
       const at = p && b.at(p);
       const model = this.pickShip(b.ships.values()) ?? (at ? b.shipAt(...at) : null);
       const ship = model && b.placed.find((s) => s.kind === model.kind);
       if (!model || !ship) return;
+      if (this.shifting && !untouched(this.shifting.find((s) => s.kind === ship.kind)!, b.shots)) {
+        this.on.denied();
+        return;
+      }
       if (e.button === 2) {
         this.rotate(ship.kind);
         this.down = null;
@@ -491,12 +543,13 @@ export class Stage {
     }, { passive: false });
   }
 
-  /** Casella avversaria sotto il puntatore: vale per tutti i mari che si possono colpire. */
+  /** Casella sotto il puntatore: vale per tutti i mari che si possono colpire, oppure per il proprio se è lì che si sceglie. */
   private enemyCell(): { cell: [number, number]; board: number } | null {
     const p = this.aimBoard >= 0 && this.onWater();
     if (!p) return null;
+    const own = this.aimBoard === 0;
     for (const b of this.boards) {
-      const cell = !b.mine && !b.out && b.shown && b.at(p);
+      const cell = b.mine === own && !b.out && b.shown && b.at(p);
       if (cell) return { cell, board: b.index };
     }
     return null;
@@ -558,7 +611,43 @@ export class Stage {
     d.ship.y = THREE.MathUtils.clamp(cy, 0, d.ship.vertical ? 10 - len : 9);
     d.model.putOn(d.ship.x - 5, d.ship.y - 5, d.ship.vertical);
     d.model.pose.lift = 0.75;
-    d.model.tint('#ff2a12', overlaps(d.ship, b.placed) ? 0.75 : 0);
+    d.model.tint('#ff2a12', this.bad(d.ship) ? 0.75 : 0);
+  }
+
+  /** Vero se la nave non può stare lì. */
+  private bad(s: Ship): boolean {
+    const b = this.mine!;
+    if (!this.shifting) return overlaps(s, b.placed);
+    const from = this.shifting.find((q) => q.kind === s.kind)!;
+    // Rimetterla dov'era è sempre permesso.
+    return !(from.x === s.x && from.y === s.y && from.vertical === s.vertical) && !tideFits(s, this.shifting, b.shots);
+  }
+
+  /** Si può spostare una nave alla volta: se se ne prende un'altra, la prima torna al suo posto. */
+  private shifted(kind: Kind): void {
+    const b = this.mine!;
+    for (const s of b.placed) {
+      const from = this.shifting!.find((q) => q.kind === s.kind)!;
+      if (s.kind === kind || (s.x === from.x && s.y === from.y && s.vertical === from.vertical)) continue;
+      Object.assign(s, from);
+      b.putShip(s);
+    }
+    this.on.shifted({ ...b.placed.find((s) => s.kind === kind)! });
+  }
+
+  /** Comincia o annulla lo spostamento dell'acqua alta. */
+  shift(on: boolean): void {
+    const b = this.mine;
+    if (!b || on === !!this.shifting) return;
+    if (on) {
+      this.shifting = b.placed;
+      b.placed = b.placed.map((s) => ({ ...s }));
+      return;
+    }
+    if (this.drag) this.cancelDrag();
+    b.placed = this.shifting!;
+    this.shifting = null;
+    for (const s of b.placed) b.putShip(s);
   }
 
   private dropDrag(): void {
@@ -567,7 +656,7 @@ export class Stage {
     this.drag = null;
     model.tint('#000000', 0);
     if (!moved) return this.rotate(ship.kind);
-    if (overlaps(ship, b.placed)) {
+    if (this.bad(ship)) {
       Object.assign(ship, before);
       model.putOn(ship.x - 5, ship.y - 5, ship.vertical);
       this.on.denied();
@@ -576,7 +665,8 @@ export class Stage {
       this.on.sound('splash', 0.4);
     }
     this.land(model);
-    this.on.fleet(b.placed.map((s) => ({ ...s })), ship.kind);
+    if (this.shifting) this.shifted(ship.kind);
+    else this.on.fleet(b.placed.map((s) => ({ ...s })), ship.kind);
   }
 
   private cancelDrag(): void {
@@ -607,14 +697,14 @@ export class Stage {
     const b = this.mine;
     const ship = b?.placed.find((s) => s.kind === kind);
     const model = b?.ships.get(kind);
-    if (!this.placing || !b || !ship || !model) return;
+    if ((!this.placing && !this.shifting) || !b || !ship || !model) return;
     const c = this.middle(ship);
     const half = Math.floor(sizeOf(kind) / 2);
     const base = { ...ship, vertical: !ship.vertical, x: ship.vertical ? c[0] - half : c[0], y: ship.vertical ? c[1] : c[1] - half };
     const options: Ship[] = [];
     for (let dx = -4; dx <= 4; dx++) for (let dy = -4; dy <= 4; dy++) options.push({ ...base, x: base.x + dx, y: base.y + dy });
     const best = options
-      .filter((s) => fits(s) && !overlaps(s, b.placed))
+      .filter((s) => fits(s) && !this.bad(s))
       .sort((p, q) => Math.hypot(p.x - base.x, p.y - base.y) - Math.hypot(q.x - base.x, q.y - base.y))[0];
     if (!best) {
       this.on.denied();
@@ -628,41 +718,167 @@ export class Stage {
       model.pose.lift = Math.sin(k * Math.PI) * 0.5;
     });
     this.on.sound('gira');
-    this.on.fleet(b.placed.map((s) => ({ ...s })), kind);
+    if (this.shifting) this.shifted(kind);
+    else this.on.fleet(b.placed.map((s) => ({ ...s })), kind);
   }
 
   // --- battaglia -------------------------------------------------------------------
 
-  setAim(cell: [number, number] | null): void {
-    if (cell && this.aimBoard >= 0) this.ocean.aim(this.aimBoard, cell[0], cell[1], 1);
+  /** Mirino su una casella, oppure su tutte quelle che una mossa coprirà. */
+  setAim(cell: [number, number] | null, cells: readonly number[] | null = null): void {
+    const on = cell && this.aimBoard >= 0;
+    if (on && !cells) this.ocean.aim(this.aimBoard, cell[0], cell[1], 1);
     else this.ocean.aim(-1, 0, 0, 0);
+    this.ocean.area(this.aimBoard, on ? cells : null);
+  }
+
+  /** Porta in vista il mare dove sta per succedere qualcosa. La vista resta ferma, a meno che fosse ingrandita altrove o serva un altro mare. */
+  private async face(b: Board): Promise<void> {
+    this.setAim(null);
+    const moved = (this.viewName === 'focus' && this.viewBoard !== b.index) || (!this.row && !b.mine && this.slot !== b.index);
+    this.view(this.viewName === 'focus' && !moved ? 'focus' : 'battle', b.index);
+    await this.fx.wait(moved ? 520 : 60);
+  }
+
+  /** Da dove parte un colpo. Quelli degli avversari sempre dalla bandiera, fuori dalla griglia: così non sembrano indicare una nave. */
+  private muzzle(from: Board, kind: Kind): THREE.Vector3 {
+    const gun = from.mine ? from.ships.get(kind) : undefined;
+    if (!gun) return from.salute();
+    void this.fx.run(420, (k) => (gun.pose.squash = 1 - Math.sin(k * Math.PI) * 0.22));
+    return gun.root.getWorldPosition(new THREE.Vector3()).setY(0.9);
+  }
+
+  /** Le mosse che non sono tiri. `text` è la scritta da fumetto, `happened` si chiama quando la cosa è successa. */
+  async playMove(ev: Move, after: PlayerView, text: string, happened: () => void): Promise<void> {
+    const by = this.boardOf(ev.by);
+    const to = this.boardOf(ev.target ?? ev.by);
+    if (!by || !to) return;
+    const mid = to.cell(4.5, 4.5);
+    if (ev.id === 'sonar') {
+      await this.face(to);
+      const at = to.cell(ev.x!, ev.y!);
+      this.lookLock = at;
+      for (let i = 0; i < 3; i++) {
+        this.on.sound('sonar');
+        this.fx.ring(at, '#8dffb0', 3.1, 1.3);
+        await this.fx.wait(430);
+      }
+      this.lookLock = null;
+      this.fx.word(text, mid, ev.ships === 0 ? '#dbe7ee' : '#8dffb0');
+      happened();
+      await this.fx.wait(1000);
+    } else if (ev.id === 'esca') {
+      const m = to.duck(ev.y! * 10 + ev.x!);
+      this.on.sound('quack');
+      this.fx.splash(m.root.getWorldPosition(new THREE.Vector3()), 0.6);
+      happened();
+      await this.fx.wait(700);
+    } else if (ev.id === 'raggio') {
+      await this.face(to);
+      this.on.sound('ufo');
+      to.hold('raggio');
+      await this.fx.wait(1100);
+      this.fx.word(text, mid, '#b8ff9e', 1.2);
+      happened();
+      await this.fx.wait(1200);
+    } else if (ev.id === 'marea') {
+      await this.face(to);
+      this.on.sound('marea');
+      this.fx.word(text, mid, '#8fe3f2', 1.2);
+      const moved = to.mine
+        ? after.ships.find((s) => to.placed.some((q) => q.kind === s.kind && (q.x !== s.x || q.y !== s.y || q.vertical !== s.vertical)))
+        : undefined;
+      const model = moved && to.ships.get(moved.kind);
+      let crest = false;
+      await this.fx.run(3300, (k) => {
+        this.ocean.level = Math.sin(k * Math.PI) * 0.95;
+        if (model) model.pose.lift = -1.9 * Math.sin(THREE.MathUtils.clamp((k - 0.2) / 0.6, 0, 1) * Math.PI);
+        if (k < 0.5 || crest) return;
+        crest = true;
+        // Al colmo della marea i segni bianchi se ne vanno e la nave riemerge altrove.
+        to.setShots(after.shots);
+        if (moved) to.putShip(moved);
+        happened();
+      });
+      this.ocean.level = 0;
+    } else if (ev.id === 'abbuffata') {
+      const at = by.mine ? by.cell(4.5, 4.5) : by.salute();
+      this.on.sound('gnam');
+      this.fx.feast(at);
+      this.fx.word(text, at, '#ffb347', by.mine ? 1.2 : 0.8);
+      happened();
+      await this.fx.wait(800);
+    }
+  }
+
+  /** La palla incatenata: tre caselle insieme, poi le navi affondate una alla volta. */
+  async playChain(ev: Move, shots: readonly Shot[], after: PlayerView, landed: () => void): Promise<void> {
+    const to = this.boardOf(ev.target!);
+    const from = this.boardOf(ev.by);
+    if (!to || !from) return;
+    await this.face(to);
+    const cells = chainCells(ev.x!, ev.y!, !!ev.vertical).map((c) => to.cell(c % 10, Math.floor(c / 10)));
+    const start = this.muzzle(from, 'ammiraglia');
+    this.on.sound('catena');
+    this.lookLock = cells[1];
+    await this.fx.flyChain(start, cells, 1150);
+    this.lookLock = null;
+    landed();
+    to.setShots(after.shots);
+    const hits = shots.filter((s) => s.result !== 'miss');
+    for (const s of shots) {
+      const p = to.cell(s.x, s.y);
+      if (s.result === 'miss') this.fx.splash(p, 0.8);
+      else this.fx.boom(p, 0.95, 'pirati');
+      const target = to.mine ? to.shipAt(s.x, s.y) : undefined;
+      if (target && s.result !== 'miss') void this.fx.run(650, (k) => (target.pose.roll = Math.sin(k * 18) * 0.35 * (1 - k)));
+    }
+    this.on.sound(hits.length ? 'boom' : 'splash');
+    this.fx.word(['SPLISH SPLASH!', 'SBAM!', 'DOPPIETTA!', 'TRIPLETTA!'][hits.length], cells[1], hits.length ? '#ffc82e' : '#8fe3f2', 1.1);
+    await this.fx.wait(hits.length ? 1150 : 900);
+    for (const s of shots) if (s.kind) await this.sink(to, after, s.kind);
+  }
+
+  /** Salta fuori la papera esca. */
+  async quack(id: string, at: number): Promise<void> {
+    const b = this.boardOf(id);
+    if (!b) return;
+    const m = b.duck(at);
+    const p = b.cell(at % 10, Math.floor(at / 10));
+    this.on.sound('papera');
+    this.fx.splash(p, 1.1, ['#ffd21f', '#ffe871', '#ffffff']);
+    this.fx.word('QUACK!', p, '#ffd21f', 1.35);
+    await this.fx.run(1500, (k) => {
+      m.pose.lift = Math.abs(Math.sin(k * Math.PI * 3)) * 2.4 * (1 - k);
+      m.pose.yaw = k * Math.PI * 4;
+    });
+    m.pose.yaw = 0;
+    await this.fx.wait(300);
+  }
+
+  /** Chi era trattenuto salta il turno. */
+  async skip(id: string, text: string): Promise<void> {
+    const b = this.boardOf(id);
+    if (!b) return;
+    await this.face(b);
+    this.on.sound('salta');
+    this.fx.word(text, b.cell(4.5, 4.5), '#ffc82e', 1.25);
+    b.hold(null);
+    await this.fx.wait(1300);
   }
 
   async playShot(ev: Shot, after: PlayerView, special: (egg: string) => void, landed: () => void): Promise<void> {
     const to = this.boardOf(ev.target);
     const from = this.boardOf(ev.by);
     if (!to || !from) return;
-    this.setAim(null);
-    // La vista resta ferma: si aspetta solo se era ingrandita altrove o se deve entrare un altro mare.
-    const moved = (this.viewName === 'focus' && this.viewBoard !== to.index) || (!this.row && !to.mine && this.slot !== to.index);
-    this.view(this.viewName === 'focus' && !moved ? 'focus' : 'battle', to.index);
-    await this.fx.wait(moved ? 520 : 60);
-
+    await this.face(to);
     const goal = to.cell(ev.x, ev.y);
-    let start: THREE.Vector3;
-    const gun = from.mine ? from.ships.get(ev.from) : undefined;
-    if (gun) {
-      start = gun.root.getWorldPosition(new THREE.Vector3()).setY(0.9);
-      void this.fx.run(420, (k) => (gun.pose.squash = 1 - Math.sin(k * Math.PI) * 0.22));
-    } else {
-      // I colpi degli avversari partono sempre dalla bandiera, fuori dalla griglia: così non sembrano indicare una nave.
-      start = from.salute();
-    }
+    const start = this.muzzle(from, ev.from);
     const extra = SPECIAL_CELLS[cellName(ev.x, ev.y)];
     const shell: Shell = extra?.shell ?? ev.style;
     this.on.sound(`lancio-${shell}`);
     this.lookLock = goal;
-    const target = to.mine ? to.shipAt(ev.x, ev.y) : undefined;
+    const target = ev.decoy ? to.duck(ev.y * 10 + ev.x) : to.mine ? to.shipAt(ev.x, ev.y) : undefined;
     await this.fx.fly(shell, start, goal, shell === 'galattica' ? 620 : 900);
     this.lookLock = null;
     landed();
@@ -750,6 +966,69 @@ export class Stage {
     this.party = { win, until: this.time + (win ? 14 : 9), next: 0 };
     this.view('end', 0);
     if (win) for (const m of this.mine?.ships.values() ?? []) if (!m.eyes.dead) this.hop(m);
+  }
+
+  /** La flotta in posa come in una foto di classe: grandi dietro, piccole davanti, affondate con gli occhi a croce. */
+  photo(ships: readonly Ship[], afloat: readonly Kind[], w: number, h: number): HTMLCanvasElement {
+    const { renderer: r, canvas, ocean } = this;
+    const was = { ratio: r.getPixelRatio(), away: ocean.u.uAway.value, grid: ocean.u.uGrid.value, level: ocean.level };
+    const cam = new THREE.PerspectiveCamera(30, w / h, 0.5, 400);
+    cam.position.set(-1, 4.9, 15);
+    cam.lookAt(0.1, 1.55, -0.6);
+    const look = new THREE.Vector3(-1, 5, 22);
+    const crew: ShipModel[] = [];
+    const row = (kinds: Kind[], z: number) => {
+      const gap = 0.75;
+      const list = kinds.flatMap((k) => ships.find((s) => s.kind === k) ?? []);
+      let x = -(list.reduce((n, s) => n + sizeOf(s.kind), 0) + gap * (list.length - 1)) / 2;
+      for (const s of list) {
+        const m = new ShipModel(s.kind, s.style);
+        m.root.position.set(x + m.size / 2, 0, z);
+        m.root.rotation.y = -0.22;
+        m.santa(this.santa);
+        if (!afloat.includes(s.kind)) {
+          m.eyes.dead = true;
+          m.pose.roll = 0.3;
+          m.pose.pitch = 0.1;
+          m.pose.lift = -0.16;
+          m.darken(0.72);
+        }
+        m.update(this.time, 1, ocean.height(m.root.position.x, z), look, 1);
+        this.scene.add(m.root);
+        crew.push(m);
+        x += m.size + gap;
+      }
+    };
+    row(['corazzata', 'ammiraglia'], -3.4);
+    row(['sottomarino', 'incrociatore', 'fregata'], -0.3);
+    row(['scialuppa', 'motovedetta', 'rimorchiatore', 'canotto'], 2.7);
+
+    const hidden = [this.fx.group, ...this.boards.map((b) => b.group), ...this.parade.map((m) => m.root)].filter((o) => o.visible);
+    for (const o of hidden) o.visible = false;
+    this.setAim(null);
+    this.boards.forEach((b) => ocean.setBoard(b.index, b.x, b.z, 0, 0));
+    ocean.u.uGrid.value = ocean.u.uAway.value = ocean.level = 0;
+    this.sky.follow(new THREE.Vector3());
+    r.setPixelRatio(1);
+    r.setSize(w, h, false);
+    r.render(this.scene, cam);
+    const out = document.createElement('canvas');
+    out.width = w;
+    out.height = h;
+    out.getContext('2d')!.drawImage(canvas, 0, 0, w, h);
+
+    // Tutto come prima, nello stesso istante: sullo schermo non si vede niente.
+    for (const m of crew) dispose(m.root);
+    for (const o of hidden) o.visible = true;
+    ocean.u.uAway.value = was.away;
+    ocean.u.uGrid.value = was.grid;
+    ocean.level = was.level;
+    this.boards.forEach((b) => ocean.setBoard(b.index, b.x, b.z, b.shown ? 1 : 0, b.highlight));
+    r.setPixelRatio(was.ratio);
+    r.setSize(canvas.clientWidth, canvas.clientHeight, false);
+    this.sky.follow(this.rig.t);
+    r.render(this.scene, this.camera);
+    return out;
   }
 
   // --- ciclo ------------------------------------------------------------------------

@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { CELLS } from '../../shared/rules';
+import { CELLS, SIZE } from '../../shared/rules';
 
 /** Onde: direzione, lunghezza, ampiezza, velocità. Le stesse formule girano sulla scheda grafica e qui. */
 const WAVES = [
@@ -33,6 +33,9 @@ uniform vec3 uDeep, uShallow, uFoam, uHorizon, uSunDir, uSunColor;
 uniform vec4 uBoard[3];      // x, z, visibile, evidenziata
 uniform sampler2D uCells;    // 100 x 3: r = stato, g = età del colpo
 uniform vec4 uAim;           // griglia, colonna, riga, intensità
+uniform vec4 uArea;          // caselle coperte da una mossa: prima colonna, prima riga, ultima colonna, ultima riga
+uniform vec4 uEcho;          // quadrato ascoltato dal sonar, stesso ordine
+uniform vec4 uMarks;         // griglia e intensità di uArea, griglia e risposta di uEcho (1 navi, 2 niente)
 varying vec3 vWorld;
 varying vec3 vNormal2;
 varying float vHeight;
@@ -127,12 +130,29 @@ void main() {
         col = mix(col, vec3(1.0, 0.8, 0.1), (0.28 + edge * 0.72) * uAim.w);
       }
     }
+    if (uMarks.w > 0.0 && float(b) == uMarks.z && all(greaterThanEqual(cell, uEcho.xy)) && all(lessThanEqual(cell, uEcho.zw))) {
+      vec2 lo = g - uEcho.xy, up = uEcho.zw + 1.0 - g;
+      float rim = min(min(lo.x, lo.y), min(up.x, up.y));
+      vec3 tint = uMarks.w < 1.5 ? vec3(0.42, 1.0, 0.55) : vec3(0.72, 0.82, 0.88);
+      col = mix(col, tint, (0.16 + 0.76 * (1.0 - smoothstep(0.07, 0.12, rim))) * on);
+    }
+    if (uMarks.y > 0.0 && float(b) == uMarks.x && all(greaterThanEqual(cell, uArea.xy)) && all(lessThanEqual(cell, uArea.zw))) {
+      float edge = smoothstep(0.36, 0.42, max(abs(f.x), abs(f.y)));
+      col = mix(col, vec3(1.0, 0.8, 0.1), (0.3 + edge * 0.6) * uMarks.y);
+    }
   }
 
   col = mix(col, uHorizon, smoothstep(45.0, 150.0, dist));
   gl_FragColor = vec4(col, 1.0);
   #include <colorspace_fragment>
 }`;
+
+/** Il rettangolo che contiene le caselle. */
+function bounds(cells: readonly number[]): THREE.Vector4 {
+  const x = cells.map((c) => c % SIZE);
+  const y = cells.map((c) => Math.floor(c / SIZE));
+  return new THREE.Vector4(Math.min(...x), Math.min(...y), Math.max(...x), Math.max(...y));
+}
 
 export interface OceanLook {
   deep: string;
@@ -173,6 +193,7 @@ export class Ocean {
       uBoard: { value: [vec(), vec(), vec()] },
       uCells: { value: this.tex },
       uAim: { value: new THREE.Vector4(-1, 0, 0, 0) },
+      uArea: { value: vec() }, uEcho: { value: vec() }, uMarks: { value: vec() },
     };
     this.mesh = new THREE.Mesh(geo, new THREE.ShaderMaterial({ vertexShader: vert, fragmentShader: frag, uniforms: this.u }));
     this.mesh.frustumCulled = false;
@@ -188,7 +209,7 @@ export class Ocean {
   setCells(board: number, shots: string): void {
     for (let i = 0; i < CELLS; i++) {
       const c = shots[i];
-      this.cells[(board * CELLS + i) * 4] = c === 'o' ? 64 : c === 'x' ? 128 : c === '#' ? 191 : 0;
+      this.cells[(board * CELLS + i) * 4] = c === 'o' || c === 'q' ? 64 : c === 'x' ? 128 : c === '#' ? 191 : 0;
     }
     this.tex.needsUpdate = true;
   }
@@ -199,6 +220,22 @@ export class Ocean {
 
   aim(board: number, x: number, y: number, power: number): void {
     (this.u.uAim.value as THREE.Vector4).set(board, x, y, power);
+  }
+
+  /** Evidenzia le caselle che la mossa coprirà. Senza caselle spegne l'evidenziazione. */
+  area(board: number, cells: readonly number[] | null): void {
+    if (cells) (this.u.uArea.value as THREE.Vector4).copy(bounds(cells));
+    const m = this.u.uMarks.value as THREE.Vector4;
+    m.x = board;
+    m.y = cells ? 1 : 0;
+  }
+
+  /** Il quadrato ascoltato dal sonar resta segnato per tutta la partita. */
+  echo(board: number, cells: readonly number[] | null, found = false): void {
+    if (cells) (this.u.uEcho.value as THREE.Vector4).copy(bounds(cells));
+    const m = this.u.uMarks.value as THREE.Vector4;
+    m.z = board;
+    m.w = cells ? (found ? 1 : 2) : 0;
   }
 
   look(l: OceanLook): void {
