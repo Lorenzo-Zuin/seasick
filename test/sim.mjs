@@ -1,0 +1,294 @@
+// Partite vere contro il server: node test/sim.mjs [http://localhost:8787]
+import { randomUUID } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
+
+const part = new AsyncLocalStorage();
+
+const BASE = process.argv[2] ?? 'http://localhost:8787';
+const WS = BASE.replace(/^http/, 'ws');
+const KINDS = ['ammiraglia', 'corazzata', 'incrociatore', 'sottomarino', 'fregata', 'motovedetta', 'rimorchiatore', 'scialuppa', 'canotto'];
+const SIZES = [5, 4, 3, 3, 3, 2, 2, 1, 1];
+const STYLES = ['marina', 'pirati', 'paperelle', 'serenissima', 'galattica'];
+const fleet = () => KINDS.map((kind, i) => ({ kind, x: 0, y: i, vertical: false, style: STYLES[i % STYLES.length] }));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+let failures = 0;
+/** Punti di fine partita, da ritrovare in classifica. */
+const results = [];
+const check = (name, ok, extra = '') => {
+  name = `[${part.getStore() ?? 'fine'}] ${name}`;
+  if (!ok) failures++;
+  console.log(`${ok ? 'ok  ' : 'ERRORE'} ${name}${ok ? '' : ' ' + extra}`);
+};
+
+const post = async (path, body) =>
+  (await fetch(BASE + path, { method: 'POST', body: JSON.stringify(body), headers: { 'content-type': 'application/json' } })).json();
+
+class Client {
+  constructor(nick) {
+    Object.assign(this, { nick, token: randomUUID(), lid: randomUUID(), room: null, events: [], errors: [], leaks: 0, closed: null, chat: [] });
+  }
+  connect(code) {
+    this.ws = new WebSocket(`${WS}/ws/${code}`);
+    this.ws.onmessage = ({ data }) => {
+      if (data === 'pong') return;
+      const m = JSON.parse(data);
+      if (m.t === 'error') this.errors.push(m.code);
+      if (m.t === 'chat') this.chat.push(m.line);
+      if (m.t === 'chatlog') this.chat = m.lines;
+      if (m.t === 'sync') {
+        this.room = m.room;
+        this.events.push(...m.ev);
+        for (const p of m.room.players) {
+          if (p.id === m.room.you || m.room.phase === 'over') continue;
+          if (p.ships.length !== KINDS.length - p.afloat.length) this.leaks++;
+        }
+        if (/token|"lid"/.test(data)) this.leaks++;
+      }
+      this.onsync?.(m);
+    };
+    this.ws.onclose = (e) => (this.closed = e.code);
+    return new Promise((res, rej) => {
+      this.ws.onopen = () => {
+        this.send({ t: 'join', token: this.token, lid: this.lid, nick: this.nick });
+        res();
+      };
+      this.ws.onerror = rej;
+    });
+  }
+  send(m) { this.ws.send(JSON.stringify(m)); }
+  get me() { return this.room?.players.find((p) => p.id === this.room.you); }
+  async until(fn, what, ms = 8000) {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      if (fn(this)) return true;
+      await sleep(15);
+    }
+    check(`attesa: ${what}`, false, JSON.stringify(this.room)?.slice(0, 300));
+    return false;
+  }
+}
+
+const ships = new Set(fleet().flatMap((f, i) => Array.from({ length: SIZES[i] }, (_, x) => f.y * 10 + x)));
+
+/** Chi manda messaggi a raffica viene scollegato, e la stanza continua per gli altri. */
+async function flood() {
+  const { code } = await post('/api/rooms', { mode: 2 });
+  const [good, bad] = [new Client('Paziente'), new Client('Raffica')];
+  await good.connect(code);
+  await bad.connect(code);
+  await bad.until(() => bad.room?.players.length === 2, 'stanza piena');
+  for (let i = 0; i < 130; i++) if (bad.ws.readyState === 1) bad.send({ t: 'emote', id: i % 4 });
+  await bad.until(() => bad.closed, 'chiusura per raffica');
+  check('raffica di messaggi: connessione chiusa', bad.closed === 1008, String(bad.closed));
+  check('raffica di messaggi: gli altri restano', good.closed === null);
+  good.ws.close();
+}
+
+async function playOut(clients) {
+  for (let n = 0; n < 400; n++) {
+    const now = clients.find((c) => c.room.turn && c.room.turn === c.room.you);
+    if (!now) {
+      if (clients[0].room.phase === 'over') return true;
+      await sleep(10);
+      continue;
+    }
+    const foe = now.room.players.find((p) => p.id !== now.room.you && !p.out);
+    const free = [...foe.shots].flatMap((c, i) => (c === '.' ? [i] : []));
+    // Le flotte sono note: sette tiri su dieci vanno a segno, così si resta sotto il limite di messaggi.
+    const good = free.filter((i) => ships.has(i));
+    const from = good.length && Math.random() < 0.7 ? good : free;
+    const at = from[Math.floor(Math.random() * from.length)];
+    const seen = clients.map((c) => c.events.length);
+    now.send({ t: 'fire', target: foe.id, x: at % 10, y: Math.floor(at / 10) });
+    await Promise.all(clients.map((c, i) => c.until(() => c.events.length > seen[i], 'esito del tiro')));
+  }
+  return clients[0].room.phase === 'over';
+}
+
+async function match(mode) {
+  const { code } = await post('/api/rooms', { mode });
+  const cs = Array.from({ length: mode }, (_, i) => new Client(`Prova ${mode}${i}`));
+  for (const c of cs) await c.connect(code);
+  await Promise.all(cs.map((c) => c.until(() => c.room?.players.length === mode, 'stanza piena')));
+  check('conto alla rovescia del posizionamento', cs[0].room.msLeft > 80000);
+
+  const extra = new Client('Imbucato');
+  await extra.connect(code);
+  await extra.until(() => extra.closed, 'chiusura');
+  check('stanza piena: ingresso rifiutato', extra.errors[0] === 'full' && extra.closed === 4403);
+
+  const cheat = fleet();
+  cheat[1].y = 0;
+  cs[0].send({ t: 'fleet', ships: cheat, ready: true });
+  await cs[0].until(() => cs[0].errors.includes('bad-fleet'), 'flotta rifiutata');
+  check('flotta sovrapposta rifiutata', !cs[0].me.ready);
+
+  for (const c of cs) c.send({ t: 'fleet', ships: fleet(), ready: true });
+  await Promise.all(cs.map((c) => c.until(() => c.room.phase === 'playing', 'inizio')));
+
+  const idle = cs.find((c) => c.room.turn !== c.room.you);
+  const on = cs.find((c) => c.room.turn === c.room.you);
+  idle.send({ t: 'fire', target: on.room.you, x: 0, y: 0 });
+  await idle.until(() => idle.errors.includes('not-your-turn'), 'turno');
+  on.send({ t: 'fire', target: on.room.you, x: 0, y: 0 });
+  on.send({ t: 'fire', target: idle.room.you, x: 50, y: 0 });
+  await on.until(() => on.errors.filter((e) => e === 'bad-shot').length === 2, 'tiri non validi');
+  check('tiri fuori turno, su di sé e fuori mare rifiutati', true);
+
+  // Riconnessione a metà partita.
+  idle.ws.close();
+  await on.until(() => on.events.some((e) => e.t === 'away'), 'disconnessione');
+  await idle.connect(code);
+  await on.until(() => on.events.some((e) => e.t === 'back'), 'ritorno');
+  check('riconnessione con le proprie navi', (await idle.until(() => idle.me?.ships.length === KINDS.length, 'navi')) && idle.room.phase === 'playing');
+
+  const done = await playOut(cs);
+  check('partita conclusa', done);
+  const r = cs[0].room;
+  check('vincitore unico e piazzamenti', r.players.map((p) => p.place).sort().join() === (mode === 2 ? '1,2' : '1,2,3'));
+  check('navi avversarie mai rivelate prima di affondare', cs.every((c) => c.leaks === 0), cs.map((c) => c.leaks).join());
+  check('bandiere diverse', new Set(r.players.map((p) => p.flag)).size === mode);
+  const win = r.players.find((p) => p.id === r.winner);
+  results.push(...r.players.map((p) => ({ nick: p.nick, points: p.points })));
+  check('punti del vincitore', win.points === win.stats.hits * 10 + win.stats.sunk * 30 + (mode === 2 ? 100 : 150), String(win.points));
+
+  for (const c of cs) c.send({ t: 'rematch' });
+  await Promise.all(cs.map((c) => c.until(() => c.room.phase === 'lobby', 'rivincita')));
+  check('rivincita: punteggio di stanza conservato', cs[0].room.players.some((p) => p.wins === 1 && p.total > 0));
+
+  for (const c of cs) c.send({ t: 'fleet', ships: fleet(), ready: true });
+  await Promise.all(cs.map((c) => c.until(() => c.room.phase === 'playing', 'seconda partita')));
+  cs[0].send({ t: 'leave' });
+  await cs[1].until(() => cs[1].events.some((e) => e.t === 'desert'), 'abbandono');
+  check('abbandono gestito', mode === 2 ? cs[1].room.phase === 'over' : cs[1].room.phase === 'playing');
+  for (const c of cs) c.ws.close();
+}
+
+async function quick() {
+  const [q1, q2] = [new Client('Rapido'), new Client('Veloce')];
+  const a = await post('/api/quick', { mode: 2 });
+  await q1.connect(a.code);
+  await q1.until(() => q1.room, 'ingresso');
+  await sleep(200);
+  const b = await post('/api/quick', { mode: 2 });
+  check('partita veloce: stessa stanza', a.code === b.code, `${a.code} ${b.code}`);
+  await q2.connect(b.code);
+  await q2.until(() => q2.room?.players.length === 2, 'coppia');
+  await sleep(200);
+  const c = await post('/api/quick', { mode: 2 });
+  check('stanza piena tolta dal porto', c.code !== a.code);
+  q1.ws.close();
+  q2.ws.close();
+}
+
+/** Molti giocatori cercano avversari nello stesso momento ed entrano con ritardi diversi. */
+async function crowd(mode, n) {
+  const cs = Array.from({ length: n }, (_, i) => new Client(`Folla ${i}`));
+  await Promise.all(cs.map(async (c) => {
+    c.code = (await post('/api/quick', { mode })).code;
+    await sleep(Math.random() * 1200);
+    await c.connect(c.code);
+    await c.until(() => c.room || c.closed, 'ingresso nella folla');
+  }));
+  await sleep(500);
+  const sizes = {};
+  for (const c of cs) sizes[c.code] = (sizes[c.code] ?? 0) + 1;
+  check(`${n} insieme in ${mode}: nessuno respinto`, cs.every((c) => !c.errors.length && !c.closed), JSON.stringify(cs.map((c) => [c.code, c.errors])));
+  check(`${n} insieme in ${mode}: stanze riempite`, Object.values(sizes).filter((k) => k === mode).length === Math.floor(n / mode), JSON.stringify(sizes));
+  for (const c of cs) if (c.ws.readyState === 1) c.send({ t: 'leave' });
+}
+
+/** La chat arriva a tutta la stanza e solo a lei, e resta per chi rientra. */
+async function chat() {
+  const { code } = await post('/api/rooms', { mode: 3 });
+  const [a, b, out] = [new Client('Loquace'), new Client('Silente'), new Client('Origliante')];
+  await a.connect(code);
+  await b.connect(code);
+  await b.until(() => b.room?.players.length === 2, 'stanza');
+  // Collegato ma senza essersi seduto: non deve leggere né scrivere.
+  out.ws = new WebSocket(`${WS}/ws/${code}`);
+  let heard = 0;
+  out.ws.onmessage = () => heard++;
+  await new Promise((r) => (out.ws.onopen = r));
+  out.send({ t: 'chat', text: 'mi senti?' });
+  a.send({ t: 'chat', text: '  Ciao <b>mare</b>\n' });
+  await b.until(() => b.chat.length === 1, 'primo messaggio');
+  check('messaggio ripulito e consegnato a entrambi', a.chat[0]?.text === 'Ciao <b>mare</b>' && b.chat[0]?.nick === 'Loquace');
+  a.send({ t: 'chat', text: 'troppo presto' });
+  b.send({ t: 'chat', text: 'x'.repeat(400) });
+  await a.until(() => a.chat.length === 2, 'secondo messaggio');
+  check('messaggi troppo vicini scartati, lunghi accorciati', a.chat[1].text === 'x'.repeat(140));
+  b.ws.close();
+  await sleep(200);
+  b.chat = [];
+  await b.connect(code);
+  await b.until(() => b.chat.length === 2, 'conversazione al rientro');
+  check('chi rientra ritrova la conversazione', b.chat[0].text === 'Ciao <b>mare</b>');
+  check('chi non è seduto non legge e non scrive', heard === 0 && !a.chat.some((l) => l.text === 'mi senti?'), String(heard));
+  out.ws.close();
+  b.send({ t: 'leave' });
+  await a.until(() => a.room.players.length === 1, 'uscita');
+  a.send({ t: 'addBot' });
+  await a.until(() => a.room.players.length === 2, 'bot');
+  // Un bot risponde sette volte su dieci: con più tentativi il silenzio completo è quasi impossibile.
+  for (let i = 0; i < 5 && (a.chat.length < 3 || a.chat.at(-1).nick === 'Loquace'); i++) {
+    a.send({ t: 'chat', text: 'Chi vince?' });
+    await sleep(3100);
+  }
+  check('un bot risponde', a.chat.at(-1).nick !== 'Loquace' && a.chat.length > 3, JSON.stringify(a.chat.slice(-3)));
+  a.send({ t: 'leave' });
+}
+
+async function bots() {
+  const solo = new Client('Solitario');
+  await solo.connect((await post('/api/rooms', { mode: 3 })).code);
+  await solo.until(() => solo.room, 'ingresso');
+  solo.send({ t: 'addBot' });
+  solo.send({ t: 'addBot' });
+  await solo.until(() => solo.room.players.length === 3, 'bot');
+  solo.send({ t: 'fleet', ships: fleet(), ready: true });
+  await solo.until(() => solo.room.phase === 'playing', 'inizio con bot');
+  if (solo.room.turn === solo.room.you) {
+    const foe = solo.room.players.find((p) => p.bot);
+    solo.send({ t: 'fire', target: foe.id, x: 9, y: 9 });
+  }
+  check('il bot spara', await solo.until(() => solo.events.some((e) => e.t === 'shot' && e.by !== solo.room.you), 'tiro del bot', 15000));
+  check('con i bot la partita non vale per la classifica', solo.room.ranked === false);
+  solo.ws.close();
+
+  const ghost = new Client('Fantasma');
+  await ghost.connect('TONNO-000');
+  await ghost.until(() => ghost.closed, 'chiusura');
+  check('stanza inesistente', ghost.errors[0] === 'no-room');
+}
+
+// Le parti non dipendono l'una dall'altra: girano insieme. Il secondo argomento ne sceglie alcune, per esempio «folla,bot».
+const PARTS = {
+  '1v1': () => match(2),
+  '1v1v1': () => match(3),
+  veloce: async () => {
+    await quick();
+    await crowd(2, 5);
+  },
+  folla: () => crowd(3, 7),
+  bot: bots,
+  raffica: flood,
+  chat,
+};
+const chosen = process.argv[3]?.split(',') ?? Object.keys(PARTS);
+await Promise.all(chosen.map((name) => part.run(name, PARTS[name])));
+
+// Senza le due partite complete non c'è niente da cercare in classifica.
+if (chosen.includes('1v1') && chosen.includes('1v1v1')) {
+  const { rows } = await (await fetch(BASE + '/api/leaderboard')).json();
+  const listed = ({ nick, points }) => rows.some((r) => r.nick === nick && r.points === points);
+  // La classifica mostra i primi venti: chi ha meno punti dell'ultimo può mancare. Chi ha zero punti non entra mai.
+  const missing = results.filter((p) => p.points > 0 && !listed(p) && !(rows.length === 20 && p.points <= rows[19].points));
+  check('classifica: ci sono tutti quelli che hanno fatto punti', results.length === 5 && !missing.length, JSON.stringify({ missing, rows }));
+  check('classifica: nessuno a zero punti', rows.every((r) => r.points > 0), JSON.stringify(rows));
+  console.log('     punti di fine partita: ' + results.map((p) => `${p.nick} ${p.points}`).join(', '));
+  check('classifica ordinata e senza dati riservati', rows.every((r, i) => !i || rows[i - 1].points >= r.points) && !JSON.stringify(rows).includes('lid'), JSON.stringify(rows));
+}
+
+console.log(failures ? `\n${failures} verifiche fallite` : '\nTutte le verifiche superate');
+process.exit(failures ? 1 : 0);

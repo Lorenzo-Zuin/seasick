@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="it">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>Ammiragli allo sbaraglio</title>
+    <meta name="description" content="La battaglia navale in 3D, da giocare online in due o in tre." />
+    <meta name="theme-color" content="#0f86a8" />
+    <meta property="og:title" content="Ammiragli allo sbaraglio" />
+    <meta property="og:description" content="La battaglia navale in 3D, da giocare online in due o in tre." />
+    <meta property="og:type" content="website" />
+    <meta property="og:locale" content="it_IT" />
+    <meta property="og:url" content="https://seasick.lorenzozuin.com/" />
+    <meta property="og:image" content="https://seasick.lorenzozuin.com/anteprima.jpg" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="icon" href="/icona.svg" type="image/svg+xml" />
+  </head>
+  <body data-screen="boot">
+    <canvas id="sea" aria-label="Il mare della battaglia"></canvas>
+
+    <main id="home" class="screen" data-pad="side">
+      <h1 id="title"><button type="button" id="title-btn"><span>Ammiragli</span> <span>allo sbaraglio</span></button></h1>
+      <form id="play" class="kiosk">
+        <p id="invite" hidden></p>
+        <label for="nick">Il tuo nome da ammiraglio</label>
+        <div class="row">
+          <input id="nick" maxlength="16" autocomplete="off" spellcheck="false" enterkeyhint="done" />
+          <button type="button" id="dice" class="square" aria-label="Nome a caso" title="Nome a caso">
+            <svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="4" /><g class="dots"><circle cx="8" cy="8" r="1.7" /><circle cx="16" cy="8" r="1.7" /><circle cx="12" cy="12" r="1.7" /><circle cx="8" cy="16" r="1.7" /><circle cx="16" cy="16" r="1.7" /></g></svg>
+          </button>
+        </div>
+        <div id="choices">
+          <fieldset class="modes">
+            <legend>Quanti ammiragli?</legend>
+            <label><input type="radio" name="mode" value="2" checked /><span>1 contro 1</span></label>
+            <label><input type="radio" name="mode" value="3" /><span>1 contro 1 contro 1</span></label>
+          </fieldset>
+          <button class="flagbtn" id="quick" type="submit">Trova avversari</button>
+          <div class="row even">
+            <button type="button" class="plain" id="friends">Gioca con amici</button>
+            <button type="button" class="plain" id="bots">Allenati con i bot</button>
+          </div>
+          <label for="code">Hai un codice?</label>
+          <div class="row">
+            <input id="code" placeholder="TONNO-123" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="13" />
+            <button type="button" class="plain" id="enter">Entra</button>
+          </div>
+        </div>
+        <div id="invited" hidden>
+          <button class="flagbtn" id="accept" type="submit">Accetta la sfida</button>
+          <button type="button" class="plain" id="decline">Vai al porto</button>
+        </div>
+      </form>
+    </main>
+
+    <aside id="dock" class="screen" data-pad="dock">
+      <div class="kiosk">
+        <header>
+          <h2>Schiera la flotta</h2>
+          <button type="button" class="plain" id="share">Invita: <b id="room-code"></b></button>
+        </header>
+        <p class="tip">Trascina una nave per spostarla, cliccala per girarla.</p>
+        <ul id="seats"></ul>
+        <div role="group" aria-labelledby="all-label">
+          <span id="all-label">Stile per tutta la flotta</span>
+          <div class="all-styles" id="all-styles"></div>
+        </div>
+        <ul id="fleet"></ul>
+        <div class="row even">
+          <button type="button" class="plain" id="shuffle">Rimescola</button>
+          <button type="button" class="flagbtn" id="ready">Pronti!</button>
+        </div>
+      </div>
+    </aside>
+
+    <section id="hud" class="screen">
+      <ul id="cards" data-pad="top"></ul>
+      <div id="bottom" data-pad="bottom">
+        <div id="targets" role="group" aria-label="Chi colpisci?" hidden></div>
+        <p id="caption" aria-live="polite"></p>
+        <button type="button" class="flagbtn" id="fire" hidden></button>
+      </div>
+      <div id="emotes">
+        <div id="emote-list" hidden></div>
+        <button type="button" class="round" id="emote-btn" aria-expanded="false" aria-label="Reazioni" title="Reazioni">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" /><path d="M8 14.2c1 1.6 2.4 2.4 4 2.4s3-.8 4-2.4" /><circle class="dot" cx="9" cy="9.6" r="1.3" /><circle class="dot" cx="15" cy="9.6" r="1.3" /></svg>
+        </button>
+      </div>
+    </section>
+
+<div id="plates"></div>
+
+    <section id="end" class="screen" data-pad="dock">
+      <div class="kiosk">
+        <h2 id="end-title"></h2>
+        <p id="end-text"></p>
+        <table id="standings"></table>
+        <div class="row even">
+          <button type="button" class="plain" id="to-port">Torna al porto</button>
+          <button type="button" class="flagbtn" id="rematch">Rivincita</button>
+        </div>
+        <div class="today" data-today></div>
+      </div>
+    </section>
+
+    <aside id="today-home" class="screen kiosk" aria-label="Classifica di oggi"><div class="today" data-today></div></aside>
+
+    <nav id="tools" aria-label="Strumenti">
+<button type="button" class="round" id="t-chat" aria-label="Chat" title="Chat" aria-expanded="false" aria-controls="chat">
+        <svg viewBox="0 0 24 24"><path d="M5 4.500h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-7L7 20.500v-4H5a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2zM8 9h8M8 12.500h5" /></svg>
+        <span id="chat-count" hidden></span>
+      </button>
+      <button type="button" class="round" id="t-scores" aria-label="Classifica" title="Classifica">
+        <svg viewBox="0 0 24 24"><path d="M7 4h10v5a5 5 0 0 1-10 0zM7 6H4c0 3 1 4.6 3.4 5M17 6h3c0 3-1 4.6-3.4 5M12 14v3M8.5 20h7M12 17c-1.6 0-2.4 1-2.6 3h5.2c-.2-2-1-3-2.6-3z" /></svg>
+      </button>
+      <button type="button" class="round" id="t-diary" aria-label="Diario di bordo" title="Diario di bordo">
+        <svg viewBox="0 0 24 24"><path d="M5 4h12a2 2 0 0 1 2 2v14H7a2 2 0 0 1-2-2zM5 18a2 2 0 0 1 2-2h12M12 7v6M9.5 10.6c.3 1.6 1.2 2.4 2.5 2.4s2.2-.8 2.5-2.4" /></svg>
+        <span id="egg-count"></span>
+      </button>
+      <button type="button" class="round" id="t-sound" aria-label="Suono" title="Suono">
+        <svg viewBox="0 0 24 24"><path d="M4 9.5v5h3.5L12 18.5v-13L7.500 9.500z" /><path class="waves" d="M15 9c1.6 1.600 1.600 4.400 0 6M17.500 6.500c3 3 3 8 0 11" /><path class="cut" d="M15.500 9.500l5 5M20.500 9.500l-5 5" /></svg>
+      </button>
+      <button type="button" class="round" id="t-exit" aria-label="Abbandona la stanza" title="Abbandona la stanza">
+        <svg viewBox="0 0 24 24"><path d="M13 4H6v16h7M10 12h10M16.500 8.500L20 12l-3.500 3.500" /></svg>
+      </button>
+    </nav>
+
+    <section id="chat" aria-label="Chat della partita" hidden>
+      <header>
+        <h2>Chat della partita</h2>
+        <button type="button" id="chat-close" aria-label="Chiudi la chat" title="Chiudi">
+          <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18" /></svg>
+        </button>
+      </header>
+      <ol id="chat-log" role="log" data-empty="Qui leggono solo gli ammiragli di questa stanza. Quando la stanza chiude, la chat sparisce."></ol>
+      <form id="chat-form">
+        <input id="chat-text" placeholder="Scrivi un messaggio" aria-label="Scrivi un messaggio" autocomplete="off" enterkeyhint="send" />
+        <button aria-label="Invia" title="Invia">
+          <svg viewBox="0 0 24 24"><path d="M4 12L20 4l-5 16-4-7z" /></svg>
+        </button>
+      </form>
+    </section>
+
+    <div id="shout" aria-hidden="true"></div>
+    <div id="toasts" role="status"></div>
+
+    <dialog id="diary" class="kiosk">
+      <h2>Diario di bordo</h2>
+      <p id="diary-count"></p>
+      <form id="whisper" class="row">
+        <input id="word" placeholder="Sussurra una parola al mare" aria-label="Sussurra una parola al mare" autocomplete="off" maxlength="20" />
+        <button class="plain">Sussurra</button>
+      </form>
+      <ol id="egg-list"></ol>
+      <form method="dialog"><button class="plain">Chiudi</button></form>
+    </dialog>
+
+    <dialog id="scores" class="kiosk">
+      <div id="room-scores"></div>
+      <div class="today" data-today></div>
+      <form method="dialog"><button class="plain">Chiudi</button></form>
+    </dialog>
+
+    <dialog id="leave" class="kiosk">
+      <h2>Abbandoni la nave?</h2>
+      <p id="leave-text"></p>
+      <form method="dialog" class="row even">
+        <button class="plain" value="no">Resto a bordo</button>
+        <button class="flagbtn" value="yes">Abbandona</button>
+      </form>
+    </dialog>
+
+    <noscript>Per giocare serve JavaScript: attivalo e ricarica la pagina.</noscript>
+    <script type="module" src="/src/client/main.ts"></script>
+  </body>
+</html>

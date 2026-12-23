@@ -1,0 +1,288 @@
+import * as THREE from 'three';
+import type { Kind, PlayerView, Ship } from '../../shared/types';
+import { CELLS, SIZE, isSunk, shipCells } from '../../shared/rules';
+import { FLAGS, drawFlag } from '../flags';
+import { Kit, ball, canvasTexture, cyl, dispose, ease, wave } from './kit';
+import { ShipModel } from './ships';
+import { rnd, type Fx } from './fx';
+import type { Ocean } from './ocean';
+
+/** Boa con fascia e pomello; la tinta arriva dall'istanza. */
+const buoyGeo = (new Kit().add(ball(0.13, 20), '#ffffff').add(cyl(0.135, 0.135, 0.04, 20), '#c9d3da').add(cyl(0.04, 0.055, 0.06, 12), '#8d99a3', { p: [0, 0.14, 0] })
+  .build().children[0] as THREE.Mesh).geometry;
+const ropeGeo = new THREE.CylinderGeometry(0.02, 0.02, 1, 5).rotateX(Math.PI / 2);
+const ropeMat = new THREE.MeshStandardMaterial({ color: '#f1dfb4', roughness: 0.9 });
+const pegGeo = new THREE.CapsuleGeometry(0.085, 0.16, 5, 12);
+const d = new THREE.Object3D();
+const v = new THREE.Vector3();
+
+/** Il tratto di mare di un giocatore: corda di boe, coordinate, bandiera, navi e segni dei colpi. */
+export class Board {
+  readonly group = new THREE.Group();
+  readonly ships = new Map<Kind, ShipModel>();
+  /** Le navi così come il server le ha comunicate. */
+  placed: Ship[] = [];
+  shots = '.'.repeat(CELLS);
+  playerId = '';
+  nick = '';
+  out = false;
+  /** Durante lo schieramento si vede solo il proprio mare. */
+  shown = true;
+  /** Posizione verso cui il mare sta scorrendo. */
+  goal = 0;
+  highlight = 0;
+  wantHighlight = 0;
+  private readonly buoys: THREE.InstancedMesh;
+  private readonly rope: THREE.InstancedMesh;
+  private readonly pegs: THREE.InstancedMesh;
+  private readonly spots: [number, number][] = [];
+  private readonly flag: THREE.Mesh;
+  private readonly labels = new THREE.Group();
+  private smoke = 0;
+
+  constructor(
+    readonly index: number, public x: number, public z: number, readonly mine: boolean, flag: number,
+    private readonly ocean: Ocean, private readonly fx: Fx,
+  ) {
+    this.goal = x;
+    this.group.position.set(x, 0, z);
+    const e = 0.22;
+    for (let i = 0; i < 4 * 9; i++) {
+      const side = Math.floor(i / 9);
+      const s = -5 - e + ((i % 9) / 9) * (10 + 2 * e);
+      this.spots.push(side === 0 ? [s, -5 - e] : side === 1 ? [5 + e, s] : side === 2 ? [-s, 5 + e] : [-5 - e, -s]);
+    }
+    this.buoys = new THREE.InstancedMesh(buoyGeo, new THREE.MeshStandardMaterial({ roughness: 0.35, vertexColors: true }), this.spots.length);
+    this.rope = new THREE.InstancedMesh(ropeGeo, ropeMat, this.spots.length);
+    this.rope.userData.shared = true;
+    this.rope.frustumCulled = false;
+    this.buoys.userData.shared = true;
+    this.buoys.castShadow = true;
+    const a = new THREE.Color(FLAGS[flag].color);
+    const b = new THREE.Color('#ffffff');
+    this.spots.forEach((_, i) => this.buoys.setColorAt(i, i % 3 === 0 ? a : b));
+    this.buoys.frustumCulled = false;
+
+    this.pegs = new THREE.InstancedMesh(pegGeo, new THREE.MeshStandardMaterial({ roughness: 0.35 }), CELLS);
+    this.pegs.userData.shared = true;
+    this.pegs.castShadow = true;
+    this.pegs.frustumCulled = false;
+    for (let i = 0; i < CELLS; i++) this.pegs.setColorAt(i, b);
+
+    this.addLabels();
+    const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.06, 2.3, 10), new THREE.MeshStandardMaterial({ color: '#ffffff' }));
+    pole.position.set(-5.75, 0.9, -5.4);
+    pole.castShadow = true;
+    const tex = canvasTexture(192, 128, (c) => drawFlag(c, flag, 192, 128));
+    this.flag = new THREE.Mesh(
+      new THREE.PlaneGeometry(1.35, 0.9, 10, 3).translate(-0.675, -0.45, 0),
+      new THREE.MeshStandardMaterial({ map: tex, side: THREE.DoubleSide, roughness: 0.8 }),
+    );
+    this.flag.position.set(-5.75, 2.02, -5.4);
+    this.flag.castShadow = true;
+    this.group.add(this.buoys, this.pegs, this.labels, pole, this.flag, this.rope);
+  }
+
+  private addLabels(): void {
+    const strip = (text: string[], vertical: boolean) =>
+      canvasTexture(vertical ? 96 : 960, vertical ? 960 : 96, (c) => {
+        c.font = '800 62px "Gabarito Variable"';
+        c.textAlign = 'center';
+        c.textBaseline = 'middle';
+        c.lineWidth = 12;
+        c.lineJoin = 'round';
+        c.strokeStyle = 'rgba(8,48,76,.55)';
+        c.fillStyle = '#ffffff';
+        text.forEach((s, i) => {
+          const [px, py] = vertical ? [48, 48 + i * 96] : [48 + i * 96, 50];
+          c.strokeText(s, px, py);
+          c.fillText(s, px, py);
+        });
+      });
+    const add = (tex: THREE.Texture, w: number, h: number, x: number, z: number) => {
+      const m = new THREE.Mesh(
+        new THREE.PlaneGeometry(w, h).rotateX(-Math.PI / 2),
+        new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false }),
+      );
+      m.position.set(x, 0.2, z);
+      this.labels.add(m);
+    };
+    add(strip([...'ABCDEFGHIJ'], false), 10, 1, 0, -5.78);
+    add(strip(Array.from({ length: 10 }, (_, i) => String(i + 1)), true), 1, 10, -5.78, 0);
+  }
+
+  moveTo(x: number, z: number): void {
+    this.x = x;
+    this.z = z;
+    this.group.position.set(x, 0, z);
+  }
+
+  /** Nasconde il mare, oppure lo fa affiorare. */
+  show(on: boolean): void {
+    if (on === this.shown) return;
+    this.shown = on;
+    this.group.visible = on;
+    if (on) void this.fx.run(900, (k) => this.group.scale.setScalar(ease.back(k)));
+  }
+
+  /** Centro di una casella in coordinate del mondo. */
+  cell(x: number, y: number, up = 0): THREE.Vector3 {
+    const wx = this.x - 5 + x + 0.5;
+    const wz = this.z - 5 + y + 0.5;
+    return new THREE.Vector3(wx, this.ocean.height(wx, wz) + up, wz);
+  }
+
+  /** Casella sotto un punto dell'acqua, o null se è fuori. */
+  at(p: THREE.Vector3): [number, number] | null {
+    const x = Math.floor(p.x - this.x + 5);
+    const y = Math.floor(p.z - this.z + 5);
+    return x >= 0 && y >= 0 && x < SIZE && y < SIZE ? [x, y] : null;
+  }
+
+  shipAt(x: number, y: number): ShipModel | undefined {
+    const s = this.placed.find((q) => shipCells(q).includes(y * SIZE + x));
+    return s && this.ships.get(s.kind);
+  }
+
+  setShots(shots: string): void {
+    this.shots = shots;
+    this.ocean.setCells(this.index, shots);
+    const c = new THREE.Color();
+    for (let i = 0; i < CELLS; i++) this.pegs.setColorAt(i, c.set(shots[i] === 'o' ? '#ffffff' : '#ff3b25'));
+    this.pegs.instanceColor!.needsUpdate = true;
+  }
+
+  putShip(s: Ship): ShipModel {
+    const old = this.ships.get(s.kind);
+    if (old && old.style === s.style) {
+      old.putOn(s.x - 5, s.y - 5, s.vertical);
+      return old;
+    }
+    if (old) dispose(old.root);
+    const m = new ShipModel(s.kind, s.style);
+    m.putOn(s.x - 5, s.y - 5, s.vertical);
+    this.group.add(m.root);
+    this.ships.set(s.kind, m);
+    return m;
+  }
+
+  /** Allinea il tratto di mare allo stato ricevuto dal server. */
+  sync(p: PlayerView, santa: boolean): void {
+    this.playerId = p.id;
+    this.nick = p.nick;
+    this.out = p.out;
+    if (this.shots !== p.shots) this.setShots(p.shots);
+    const known = new Set(this.placed.map((s) => s.kind));
+    this.placed = p.ships;
+    for (const s of p.ships) {
+      const m = this.putShip(s);
+      m.santa(santa);
+      if (isSunk(s, p.shots) && !m.eyes.dead) this.wreck(m, false);
+      else if (!this.mine && !known.has(s.kind)) {
+        // A fine partita le navi avversarie superstiti riemergono.
+        void this.fx.run(900, (k) => (m.pose.lift = -1.6 * (1 - ease.back(k))));
+      }
+    }
+    for (const [kind, m] of this.ships) {
+      if (!p.ships.some((s) => s.kind === kind)) {
+        dispose(m.root);
+        this.ships.delete(kind);
+      }
+    }
+  }
+
+  wreck(m: ShipModel, animate: boolean): Promise<void> {
+    const side = m.seed > 50 ? 1 : -1;
+    const from = { ...m.pose };
+    m.eyes.dead = true;
+    const apply = (k: number) => {
+      m.pose.roll = THREE.MathUtils.lerp(from.roll, 0.5 * side, k);
+      m.pose.pitch = THREE.MathUtils.lerp(from.pitch, 0.1 * side, k);
+      m.pose.lift = THREE.MathUtils.lerp(from.lift, -0.26 - m.hover, k);
+      m.darken(1 - 0.42 * k);
+    };
+    if (!animate) {
+      apply(1);
+      return Promise.resolve();
+    }
+    return this.fx.run(1100, (k) => apply(ease.inOut(k)));
+  }
+
+  clear(): void {
+    for (const m of this.ships.values()) dispose(m.root);
+    this.ships.clear();
+    this.placed = [];
+    this.setShots('.'.repeat(CELLS));
+  }
+
+  update(t: number, dt: number, look: THREE.Vector3 | null, sway: number, dance: number): void {
+    if (Math.abs(this.goal - this.x) > 0.01) this.moveTo(this.x + (this.goal - this.x) * Math.min(1, dt * 9), this.z);
+    this.highlight += (this.wantHighlight - this.highlight) * Math.min(1, dt * 5);
+    this.ocean.setBoard(this.index, this.x, this.z, this.shown ? 1 : 0, this.highlight);
+    if (!this.shown) return;
+    this.spots.forEach(([bx, bz], i) => {
+      d.position.set(bx, this.ocean.height(this.x + bx, this.z + bz) + 0.03, bz);
+      d.scale.setScalar(i % 9 === 0 ? 1.75 : i % 3 === 0 ? 1.15 : 0.62);
+      d.updateMatrix();
+      this.buoys.setMatrixAt(i, d.matrix);
+    });
+    this.buoys.instanceMatrix.needsUpdate = true;
+    // Corda tesa da una boa alla successiva.
+    d.scale.setScalar(1);
+    this.spots.forEach(([ax, az], i) => {
+      const [bx, bz] = this.spots[(i + 1) % this.spots.length];
+      const ay = this.ocean.height(this.x + ax, this.z + az) + 0.05;
+      const by = this.ocean.height(this.x + bx, this.z + bz) + 0.05;
+      d.position.set((ax + bx) / 2, (ay + by) / 2, (az + bz) / 2);
+      d.lookAt(v.set(bx, by, bz));
+      d.scale.z = Math.hypot(bx - ax, by - ay, bz - az);
+      d.updateMatrix();
+      this.rope.setMatrixAt(i, d.matrix);
+      d.rotation.set(0, 0, 0);
+    });
+    d.scale.setScalar(1);
+    this.rope.instanceMatrix.needsUpdate = true;
+    this.labels.position.y = this.ocean.level;
+    this.flag.parent!.children[3].position.y = 0.9 + this.ocean.level;
+    this.flag.position.y = 2.02 + this.ocean.level;
+    wave(this.flag, t, 0.12);
+
+    this.smoke -= dt;
+    const puff = this.smoke <= 0;
+    if (puff) this.smoke = 0.13;
+    for (let i = 0; i < CELLS; i++) {
+      const c = this.shots[i];
+      const cx = (i % SIZE) - 4.5;
+      const cz = Math.floor(i / SIZE) - 4.5;
+      const show = c === 'o' || (c === 'x' && !this.mine);
+      d.position.set(cx, this.ocean.height(this.x + cx, this.z + cz) + 0.1, cz);
+      d.rotation.set(Math.sin(t * 1.4 + i) * 0.16, 0, Math.cos(t * 1.2 + i * 2) * 0.16);
+      d.scale.setScalar(show ? 1 : 0);
+      d.updateMatrix();
+      this.pegs.setMatrixAt(i, d.matrix);
+      if (!puff) continue;
+      if (c === 'x' && Math.random() < 0.75) {
+        v.set(this.x + cx + rnd(-0.16, 0.16), this.ocean.height(this.x + cx, this.z + cz) + (this.mine ? 0.5 : 0.2), this.z + cz + rnd(-0.16, 0.16));
+        this.fx.spark(v, Math.random() < 0.5 ? '#ffb02e' : '#ff5a1f', { v: [0, rnd(0.7, 1.5), 0], life: rnd(0.3, 0.55), from: rnd(0.12, 0.2), to: 0 });
+        if (Math.random() < 0.55) this.fx.puff(v, '#6b6675', { v: [rnd(0, 0.35), rnd(0.9, 1.5), 0], life: rnd(0.8, 1.4), from: 0.1, to: 0.24 * Math.random() });
+      } else if (c === '#' && Math.random() < 0.1) {
+        v.set(this.x + cx + rnd(-0.3, 0.3), this.ocean.height(this.x + cx, this.z + cz), this.z + cz + rnd(-0.3, 0.3));
+        this.fx.puff(v, '#e8fbff', { v: [0, rnd(0.2, 0.5), 0], life: 0.7, from: 0.04, to: 0.1 });
+      }
+    }
+    d.rotation.set(0, 0, 0);
+    this.pegs.instanceMatrix.needsUpdate = true;
+
+    for (const m of this.ships.values()) {
+      const p = m.root.position;
+      const water = this.ocean.height(this.x + p.x, this.z + p.z);
+      if (dance && !m.eyes.dead) {
+        const beat = Math.abs(Math.sin(t * 6.6 + m.seed));
+        m.pose.squash = 1 + (beat - 0.5) * 0.24 * dance;
+        m.pose.yaw = Math.sin(t * 3.3 + m.seed) * 0.16 * dance;
+        m.pose.lift = beat * 0.22 * dance;
+      }
+      m.update(t, dt, water, look, sway);
+    }
+  }
+}

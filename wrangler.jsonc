@@ -1,0 +1,27 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "ammiragli-allo-sbaraglio",
+  "main": "src/server/index.ts",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  "routes": [{ "pattern": "seasick.lorenzozuin.com", "custom_domain": true }],
+  "send_metrics": false,
+  "preview_urls": false,
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/", "/api/*", "/ws/*"]
+  },
+  "dev": { "host": "localhost:8787" },
+  "durable_objects": {
+    "bindings": [
+      { "name": "ROOMS", "class_name": "Room" },
+      { "name": "PORT", "class_name": "Port" },
+      { "name": "SCORES", "class_name": "Scores" }
+    ]
+  },
+  "ratelimits": [{ "name": "LIMITER", "namespace_id": "2026", "simple": { "limit": 30, "period": 60 } }],
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Room", "Port", "Scores"] }],
+  "observability": { "enabled": true }
+}
