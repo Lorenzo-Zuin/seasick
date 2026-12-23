@@ -29,16 +29,18 @@ export default {
       return Response.redirect(url.href, 301);
     }
 
+    // Il confronto è fra testi: un'origine scritta male non deve far cadere la richiesta in errore.
     const origin = req.headers.get('origin');
-    if (origin && new URL(origin).host !== url.host) return json({ error: 'origin' }, 403);
+    if (origin && origin !== url.origin) return json({ error: 'origin' }, 403);
+    // L'indirizzo serve solo al contatore di Cloudflare: non viene salvato.
+    const ip = req.headers.get('cf-connecting-ip') ?? 'locale';
 
     if (pathname === '/api/leaderboard' && req.method === 'GET') {
       return json(await env.SCORES.getByName('classifica').top());
     }
 
     if ((pathname === '/api/quick' || pathname === '/api/rooms') && req.method === 'POST') {
-      // L'indirizzo serve solo al contatore di Cloudflare: non viene salvato.
-      const { success } = await env.LIMITER.limit({ key: req.headers.get('cf-connecting-ip') ?? 'locale' });
+      const { success } = await env.LIMITER.limit({ key: ip });
       if (!success) return json({ error: 'slow down' }, 429);
       const body = (await req.json().catch(() => null)) as { mode?: unknown; again?: unknown } | null;
       if (body?.mode !== 2 && body?.mode !== 3) return json({ error: 'mode' }, 400);
@@ -53,6 +55,9 @@ export default {
       const code = pathname.slice(4).toUpperCase();
       if (!CODE.test(code)) return json({ error: 'code' }, 400);
       if (req.headers.get('upgrade')?.toLowerCase() !== 'websocket') return json({ error: 'upgrade' }, 426);
+      // Chi prova i codici uno dopo l'altro si ferma qui, con un conto separato da quello delle stanze create.
+      // In locale le prove aprono molte connessioni di seguito.
+      if (url.hostname !== 'localhost' && !(await env.LIMITER.limit({ key: `ws:${ip}` })).success) return json({ error: 'slow down' }, 429);
       return env.ROOMS.getByName(code).fetch(req);
     }
 

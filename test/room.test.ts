@@ -17,10 +17,11 @@ class Seat {
   ev: GameEvent[] = [];
   errors: string[] = [];
   syncs = 0;
+  closed = false;
   constructor(readonly table: Table, readonly n: number) {}
   serializeAttachment(v: unknown) { this.tag = structuredClone(v); }
   deserializeAttachment() { return this.tag; }
-  close() {}
+  close() { this.closed = true; }
   send(raw: string) {
     const m = JSON.parse(raw) as ServerMsg;
     if (m.t === 'error') this.errors.push(m.code);
@@ -55,10 +56,12 @@ class Table {
         get: async (k: string) => structuredClone(this.store.get(k)), put: async (k: string, v: unknown) => void this.store.set(k, structuredClone(v)),
         setAlarm: async (t: number) => void (this.alarmAt = t), deleteAlarm: async () => void (this.alarmAt = null), deleteAll: async () => this.store.clear(),
       },
-      getWebSockets: () => this.seats, acceptWebSocket: () => {}, setWebSocketAutoResponse: () => {}, blockConcurrencyWhile: (f: () => Promise<void>) => (this.ready = f()), waitUntil: () => {},
+      getWebSockets: () => this.seats, acceptWebSocket: (ws: Seat) => void this.seats.push(ws), setWebSocketAutoResponse: () => {}, blockConcurrencyWhile: (f: () => Promise<void>) => (this.ready = f()), waitUntil: () => {},
     };
     this.room = new Room(ctx as never, { PORT: stub, SCORES: stub } as never);
   }
+  /** Vero finché la stanza ha qualcosa di salvato. */
+  get saved() { return this.store.size > 0; }
   async open(mode: 2 | 3) {
     await this.ready;
     await this.room.init('PROVA-100', mode, false, true);
@@ -350,5 +353,47 @@ describe('partite intere con i bot', () => {
     }
     expect(used.size).toBe(6);
     expect(byBot.size).toBe(6);
+  });
+});
+
+describe('stanze che non servono più', () => {
+  it('se le connessioni cadono senza avviso, il controllo periodico libera i posti e la stanza si cancella', async () => {
+    const t = new Table();
+    await t.open(2);
+    await t.sit(1);
+    // In attesa, con una persona collegata, il gioco non ha scadenze: resta solo il controllo.
+    expect(t.alarmAt).toBeGreaterThan(Date.now() + 3_600_000);
+    t.seats.length = 0;
+    for (let i = 0; i < 5 && t.saved; i++) await t.tick();
+    expect(t.saved).toBe(false);
+  });
+
+  it('il controllo già fissato non si sposta a ogni salvataggio', async () => {
+    const t = new Table();
+    await t.open(2);
+    const a = await t.sit(1);
+    const check = t.alarmAt;
+    await a.say({ t: 'chat', text: 'ciao' });
+    await a.say({ t: 'rules', moves: false, best: 3 });
+    expect(t.alarmAt).toBe(check);
+  });
+
+  it('le connessioni che non entrano in stanza non si accumulano: restano le ultime otto', async () => {
+    const t = new Table();
+    await t.open(2);
+    const a = await t.sit(1);
+    const real = globalThis.Response;
+    vi.stubGlobal('Response', class {});
+    vi.stubGlobal('WebSocketPair', class { 0 = null; 1 = new Seat(t, 0); });
+    try {
+      for (let i = 0; i < 11; i++) {
+        vi.setSystemTime(Date.now() + 10);
+        await t.room.fetch();
+      }
+    } finally {
+      vi.stubGlobal('Response', real);
+    }
+    expect(t.seats.filter((s) => s !== a).map((s) => s.closed)).toEqual([true, true, true, ...Array<boolean>(8).fill(false)]);
+    expect(a.closed).toBe(false);
   });
 });
