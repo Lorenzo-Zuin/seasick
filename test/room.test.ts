@@ -45,6 +45,9 @@ class Seat {
 class Table {
   seats: Seat[] = [];
   alarmAt: number | null = null;
+  /** Gli orari passati a setAlarm, uno per chiamata: ognuna conta come una riga scritta. */
+  alarms: number[] = [];
+  saves = 0;
   scores: unknown[] = [];
   ready = Promise.resolve();
   room: InstanceType<typeof Room>;
@@ -53,8 +56,11 @@ class Table {
     const stub = { getByName: () => ({ report: async () => {}, add: async (e: unknown) => void this.scores.push(e) }) };
     const ctx = {
       storage: {
-        get: async (k: string) => structuredClone(this.store.get(k)), put: async (k: string, v: unknown) => void this.store.set(k, structuredClone(v)),
-        setAlarm: async (t: number) => void (this.alarmAt = t), deleteAlarm: async () => void (this.alarmAt = null), deleteAll: async () => this.store.clear(),
+        get: async (k: string) => structuredClone(this.store.get(k)), put: async (k: string, v: unknown) => {
+          if (k === 'room') this.saves++;
+          this.store.set(k, structuredClone(v));
+        },
+        getAlarm: async () => this.alarmAt, setAlarm: async (t: number) => void this.alarms.push((this.alarmAt = t)), deleteAlarm: async () => void (this.alarmAt = null), deleteAll: async () => this.store.clear(),
       },
       getWebSockets: () => this.seats, acceptWebSocket: (ws: Seat) => void this.seats.push(ws), setWebSocketAutoResponse: () => {}, blockConcurrencyWhile: (f: () => Promise<void>) => (this.ready = f()), waitUntil: () => {},
     };
@@ -75,6 +81,8 @@ class Table {
   /** Fa scattare la prossima scadenza. */
   async tick() {
     vi.setSystemTime(this.alarmAt!);
+    // Come su Cloudflare: quando suona, la sveglia non è più fissata.
+    this.alarmAt = null;
     await this.room.alarm();
   }
   /** Nessun messaggio deve raccontare più di quanto il gioco permette. */
@@ -376,6 +384,37 @@ describe('stanze che non servono più', () => {
     await a.say({ t: 'chat', text: 'ciao' });
     await a.say({ t: 'rules', moves: false, best: 3 });
     expect(t.alarmAt).toBe(check);
+  });
+
+  it('in partita la sveglia si fissa solo quando cambia orario', async () => {
+    const [a, b, t] = await duel('esca');
+    const since = async (f: () => Promise<unknown>) => {
+      const [saves, alarms] = [t.saves, t.alarms.length];
+      await f();
+      return { saves: t.saves - saves, alarms: t.alarms.length - alarms };
+    };
+    // Un tiro sposta la scadenza del turno: una chiamata sola.
+    expect(await since(() => fire(a, 99))).toEqual({ saves: 1, alarms: 1 });
+    // La papera esca, chi non è di turno che cade e poi rientra: si salva, ma la scadenza resta quella.
+    expect(await since(async () => {
+      await b.say({ t: 'move', x: 8, y: 8 });
+      await t.room.webSocketClose(a as never);
+      await a.say({ t: 'join', token: uuid(a.n), lid: uuid(a.n + 50), nick: 'Prova' });
+    })).toEqual({ saves: 3, alarms: 0 });
+    // Una sveglia suonata va fissata di nuovo anche allo stesso orario, altrimenti la partita si ferma.
+    const due = t.alarmAt;
+    t.alarmAt = null;
+    await t.room.alarm();
+    expect(t.alarmAt).toBe(due);
+    expect((await since(() => t.tick())).alarms).toBe(1);
+    expect(t.alarmAt).toBeGreaterThan(Date.now());
+    while (a.room.phase === 'playing') {
+      const [s, foe] = a.turn ? [a, b] : [b, a];
+      await fire(s, freeCells(foe.me.shots)[0]);
+    }
+    // Una sola chiamata ripete l'orario della precedente: quella dopo la sveglia suonata in anticipo.
+    expect(t.alarms.filter((at, i) => at === t.alarms[i - 1])).toEqual([due]);
+    expect(t.alarms.length).toBeLessThan(t.saves);
   });
 
   it('le connessioni che non entrano in stanza non si accumulano: restano le ultime otto', async () => {

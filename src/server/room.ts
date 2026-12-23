@@ -112,12 +112,15 @@ export class Room extends DurableObject<Env> {
   private traffic = new WeakMap<WebSocket, { from: number; n: number }>();
   /** Il prossimo controllo di chi è collegato, se è l'unica scadenza della stanza. */
   private checkAt: number | null = null;
+  /** L'orario della sveglia già fissata: rifissarla uguale conterebbe come un'altra riga scritta. */
+  private wakeAt: number | null = null;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'));
     void ctx.blockConcurrencyWhile(async () => {
       const saved = await ctx.storage.get<State>('room');
+      this.wakeAt = await ctx.storage.getAlarm();
       // Le stanze aperte con la versione precedente finiscono con le regole che avevano.
       this.s = saved
         ? {
@@ -739,6 +742,8 @@ export class Room extends DurableObject<Env> {
   // --- tempo ----------------------------------------------------------------
 
   async alarm(): Promise<void> {
+    // La sveglia appena suonata non c'è più: la prossima va fissata anche se l'orario è lo stesso.
+    this.wakeAt = null;
     const s = this.s;
     if (!s) return;
     // Una connessione può cadere senza avviso: chi non c'è più libera il posto, e la stanza vuota si cancella.
@@ -752,6 +757,8 @@ export class Room extends DurableObject<Env> {
       await this.news;
       this.s = null;
       this.chat = [];
+      this.wakeAt = null;
+      this.checkAt = null;
       await this.ctx.storage.deleteAll();
       return;
     }
@@ -846,13 +853,19 @@ export class Room extends DurableObject<Env> {
     const next = Math.min(...times);
     if (Number.isFinite(next)) {
       this.checkAt = null;
-      return this.ctx.storage.setAlarm(Math.max(next, Date.now() + 20));
+      return this.wake(Math.max(next, Date.now() + 20));
     }
     // Senza altre scadenze resta un controllo ogni tanto: una stanza che nessuno sveglia più non rimane salvata per sempre.
     // Il controllo già fissato non si sposta a ogni salvataggio.
     if (this.checkAt !== null && this.checkAt > Date.now()) return;
     this.checkAt = Date.now() + CHECK_MS;
-    await this.ctx.storage.setAlarm(this.checkAt);
+    await this.wake(this.checkAt);
+  }
+
+  private async wake(at: number): Promise<void> {
+    if (at === this.wakeAt) return;
+    this.wakeAt = at;
+    await this.ctx.storage.setAlarm(at);
   }
 
   /** La stanza vista da un giocatore: le navi avversarie a galla non escono mai dal server. */
