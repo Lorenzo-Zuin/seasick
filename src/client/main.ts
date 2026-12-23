@@ -4,6 +4,7 @@ import '@fontsource-variable/gabarito/index.css';
 import './style.css';
 import type { Best, ErrorCode, GameEvent, Kind, MoveId, PlayerView, RoomView, ScoreRow, ServerMsg, Ship, StyleId } from '../shared/types';
 import { FLEET, SIZE, STYLES, TURN_MS, cellIndex, cellName, parseFleet } from '../shared/rules';
+import { rude } from '../shared/names';
 import { FLAGSHIP, MOVE_OF, chainCells, decoyFits, sonarCells, winsNeeded } from '../shared/moves';
 import { sound } from './audio';
 import { Chat, faceButtons } from './chat';
@@ -206,6 +207,8 @@ class Game {
   }
 
   private toast(text: string, className = ''): void {
+    // Lo stesso avviso ripetuto prende il posto di quello di prima.
+    for (const old of [...$('toasts').children]) if (old.textContent === text) old.remove();
     const el = h('div', { className }, text);
     $('toasts').append(el);
     setTimeout(() => el.remove(), 4600);
@@ -250,7 +253,17 @@ class Game {
     void this.loadToday();
   }
 
+  /** Un nome volgare si ferma qui, prima di cercare una stanza. */
+  private polite(): boolean {
+    if (!rude(this.nick)) return true;
+    this.toast('Questo nome fa arrossire i delfini. Cambialo.');
+    sound.play('no');
+    $<HTMLInputElement>('nick').select();
+    return false;
+  }
+
   private enter(code: string, retries = 0): void {
+    if (!this.polite()) return;
     this.retries = retries;
     localStorage.setItem('nome', $<HTMLInputElement>('nick').value.trim());
     sessionStorage.setItem('stanza', code);
@@ -259,6 +272,7 @@ class Game {
   }
 
   private async ask(kind: 'quick' | 'rooms', bots = false, retries = kind === 'quick' ? 3 : 0): Promise<void> {
+    if (!this.polite()) return;
     const mode = $<HTMLFormElement>('play').querySelector<HTMLInputElement>('[name=mode]:checked')!.value === '3' ? 3 : 2;
     const buttons = [...document.querySelectorAll<HTMLButtonElement>('#play button')];
     buttons.forEach((b) => (b.disabled = true));

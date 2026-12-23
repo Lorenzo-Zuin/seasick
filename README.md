@@ -31,6 +31,18 @@ A fine partita si può fare una cartolina con la propria flotta, da mandare agli
 | `npm run sim` | Gioca partite complete contro il server locale. Accetta un altro indirizzo e le parti da provare: `npm run sim -- https://… folla,bot`. Le parti `1v1` e `1v1v1` scrivono in classifica |
 | `npm run deploy` | Controlla i tipi, prova le regole, prepara il gioco e lo rilascia su Cloudflare |
 
+## Classifica e nomi
+
+La classifica si azzera da sola a mezzanotte. Per azzerarla prima, nella pagina [Durable Objects](https://dash.cloudflare.com/?to=/:account/workers/durable-objects) di Cloudflare apri lo spazio che finisce con `Scores`, premi **Data Studio**, scrivi il nome `classifica` ed esegui:
+
+```sql
+DELETE FROM scores;
+```
+
+Per togliere un solo giocatore: `DELETE FROM scores WHERE nick = 'Nome';`. La cancellazione è definitiva.
+
+I nomi volgari sono fermati da `src/shared/names.ts`, sia nella pagina sia sul server. Per vietare un'altra parola basta aggiungerla lì: sparisce anche dalla classifica già salvata.
+
 ## Com'è fatto
 
 - `src/shared`: regole e messaggi, usati dal gioco e dal server.

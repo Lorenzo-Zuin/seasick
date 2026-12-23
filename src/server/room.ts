@@ -4,11 +4,12 @@ import type {
 } from '../shared/types';
 import {
   CELLS, CHAT_GAP_MS, PLACE_MS, POINTS, SHARED_EGGS, SIZE, TURN_MS,
-  FLEET, afloat, cellIndex, cleanChat, cleanNick, inside, isEmote, isSunk, parseFleet, randomFleet, resolveShot, shipCells, sizeOf,
+  FLEET, afloat, cellIndex, cleanChat, inside, isEmote, isSunk, parseFleet, randomFleet, resolveShot, shipCells, sizeOf,
 } from '../shared/rules';
 import {
   FEAST, FLAGSHIP, TIDE_WASH, chainCells, decoyFits, hasFlagship, moveOf, sonarCells, sonarCenter, tideFits, unmask, winsNeeded,
 } from '../shared/moves';
+import { decentNick } from '../shared/names';
 import { aimAt, botMove, type Choice } from './bot';
 import { botFace, botReply } from './chatter';
 import type { Env } from './index';
@@ -246,7 +247,7 @@ export class Room extends DurableObject<Env> {
 
     if (s.phase !== 'lobby' || s.players.length >= s.mode) return this.fail(ws, 'full', 4403);
 
-    const me = this.seat(cleanNick(msg.nick), false);
+    const me = this.seat(decentNick(msg.nick), false);
     me.token = msg.token;
     me.lid = msg.lid;
     ws.serializeAttachment({ id: me.id });

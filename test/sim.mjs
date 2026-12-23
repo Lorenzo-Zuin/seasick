@@ -286,6 +286,12 @@ async function bots() {
   check('con i bot la partita non vale per la classifica', solo.room.ranked === false);
   solo.ws.close();
 
+  const sailor = new Client('c4zz0ne');
+  await sailor.connect((await post('/api/rooms', { mode: 2 })).code);
+  await sailor.until(() => sailor.me, 'ingresso con un nome volgare');
+  check('un nome volgare viene cambiato', sailor.me.nick !== 'c4zz0ne' && /^[A-Z]/.test(sailor.me.nick), sailor.me.nick);
+  sailor.send({ t: 'leave' });
+
   const ghost = new Client('Fantasma');
   await ghost.connect('TONNO-000');
   await ghost.until(() => ghost.closed, 'chiusura');

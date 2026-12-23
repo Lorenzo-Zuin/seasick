@@ -1,5 +1,6 @@
 import { DurableObject } from 'cloudflare:workers';
 import type { ScoreRow } from '../shared/types';
+import { rude } from '../shared/names';
 import type { Env } from './index';
 
 export interface ScoreEntry {
@@ -39,11 +40,12 @@ export class Scores extends DurableObject<Env> {
   top(): { rows: ScoreRow[] } {
     const rows = this.ctx.storage.sql
       .exec<ScoreRow & Record<string, SqlStorageValue>>(
-        'SELECT nick, points, wins, matches FROM scores WHERE day = ? ORDER BY points DESC, wins DESC, matches LIMIT 20',
+        'SELECT nick, points, wins, matches FROM scores WHERE day = ? ORDER BY points DESC, wins DESC, matches LIMIT 200',
         day(),
       )
       .toArray();
-    return { rows };
+    // Il controllo vale anche per i nomi salvati prima di una parola aggiunta all'elenco.
+    return { rows: rows.filter((r) => !rude(r.nick)).slice(0, 20) };
   }
 
   async alarm(): Promise<void> {
