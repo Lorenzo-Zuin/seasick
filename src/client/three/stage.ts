@@ -655,8 +655,8 @@ export class Stage {
       start = gun.root.getWorldPosition(new THREE.Vector3()).setY(0.9);
       void this.fx.run(420, (k) => (gun.pose.squash = 1 - Math.sin(k * Math.PI) * 0.22));
     } else {
-      // Da dove parte il colpo avversario non si deve capire: punto a caso sulla sua griglia.
-      start = new THREE.Vector3(from.x + rnd(-4, 4), 1, from.z + rnd(-4, 4));
+      // I colpi degli avversari partono sempre dalla bandiera, fuori dalla griglia: così non sembrano indicare una nave.
+      start = from.salute();
     }
     const extra = SPECIAL_CELLS[cellName(ev.x, ev.y)];
     const shell: Shell = extra?.shell ?? ev.style;

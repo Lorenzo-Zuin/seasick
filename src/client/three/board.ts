@@ -125,6 +125,12 @@ export class Board {
     if (on) void this.fx.run(900, (k) => this.group.scale.setScalar(ease.back(k)));
   }
 
+  /** La bandiera scatta per dare il via al colpo. Restituisce la cima dell'asta. */
+  salute(): THREE.Vector3 {
+    void this.fx.run(420, (k) => this.flag.scale.setScalar(1 + Math.sin(k * Math.PI) * 0.45));
+    return new THREE.Vector3(this.x - 5.75, 2.2 + this.ocean.level, this.z - 5.4);
+  }
+
   /** Centro di una casella in coordinate del mondo. */
   cell(x: number, y: number, up = 0): THREE.Vector3 {
     const wx = this.x - 5 + x + 0.5;
