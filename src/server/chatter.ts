@@ -1,3 +1,5 @@
+import { EMOTES } from '../shared/rules';
+
 /** Cosa rispondono i bot quando qualcuno scrive nella chat della stanza. */
 const ANSWERS = [
   'Chiedilo ai gabbiani, io sto remando.',
@@ -17,6 +19,7 @@ const REMARKS = [
   'Bella questa. La racconto ai pesci.',
 ];
 
-const pick = (list: string[]): string => list[Math.floor(Math.random() * list.length)];
+const pick = (list: readonly string[]): string => list[Math.floor(Math.random() * list.length)];
 
+export const botFace = (): string => pick(EMOTES);
 export const botReply = (text: string): string => pick(/\?\s*$/.test(text) ? ANSWERS : REMARKS);

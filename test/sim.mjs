@@ -35,6 +35,7 @@ class Client {
       if (m.t === 'error') this.errors.push(m.code);
       if (m.t === 'chat') this.chat.push(m.line);
       if (m.t === 'chatlog') this.chat = m.lines;
+      if (m.t === 'mark') this.chat.find((l) => l.n === m.n).marks = m.marks;
       if (m.t === 'sync') {
         this.room = m.room;
         this.events.push(...m.ev);
@@ -224,18 +225,47 @@ async function chat() {
   await b.connect(code);
   await b.until(() => b.chat.length === 2, 'conversazione al rientro');
   check('chi rientra ritrova la conversazione', b.chat[0].text === 'Ciao <b>mare</b>');
+
+  const marks = (c, i = 0) => (c.chat[i].marks ?? []).map((m) => `${m.nick} ${m.id}`).join();
+  const { n } = a.chat[0];
+  out.send({ t: 'mark', n, id: 'cuore' });
+  b.send({ t: 'mark', n, id: 'inventata' });
+  b.send({ t: 'mark', n: 999, id: 'cuore' });
+  await sleep(300);
+  b.send({ t: 'mark', n, id: 'cuore' });
+  await a.until(() => marks(a), 'reazione al messaggio');
+  await b.until(() => marks(b), 'reazione al messaggio');
+  check('reazione consegnata a entrambi, quelle non valide ignorate', marks(a) === 'Silente cuore' && marks(b) === marks(a), marks(a));
+  await sleep(300);
+  b.send({ t: 'mark', n, id: 'risata' });
+  a.send({ t: 'mark', n, id: 'risata' });
+  await a.until(() => marks(a).split(',').length === 2, 'seconda reazione');
+  await sleep(300);
+  check('una faccia diversa sostituisce la prima', !marks(a).includes('cuore') && marks(a).includes('Silente risata') && marks(a).includes('Loquace risata'), marks(a));
+  b.send({ t: 'mark', n, id: 'risata' });
+  await a.until(() => marks(a) === 'Loquace risata', 'reazione tolta');
+  b.send({ t: 'emote', id: 'pomodoro' });
+  await a.until(() => a.chat.length === 3, 'reazione nella conversazione');
+  check('la reazione a tutti resta nella chat', a.chat[2].emote === 'pomodoro' && a.chat[2].nick === 'Silente' && a.chat[2].n === n + 2);
+  b.ws.close();
+  await sleep(200);
+  b.chat = [];
+  await b.connect(code);
+  await b.until(() => b.chat.length === 3, 'reazioni al rientro');
+  check('chi rientra ritrova le reazioni', marks(b) === 'Loquace risata' && b.chat[2].emote === 'pomodoro', marks(b));
   check('chi non è seduto non legge e non scrive', heard === 0 && !a.chat.some((l) => l.text === 'mi senti?'), String(heard));
   out.ws.close();
   b.send({ t: 'leave' });
   await a.until(() => a.room.players.length === 1, 'uscita');
   a.send({ t: 'addBot' });
   await a.until(() => a.room.players.length === 2, 'bot');
-  // Un bot risponde sette volte su dieci: con più tentativi il silenzio completo è quasi impossibile.
-  for (let i = 0; i < 5 && (a.chat.length < 3 || a.chat.at(-1).nick === 'Loquace'); i++) {
+  // Il bot risponde a parole sette volte su dieci, altrimenti con una faccia sul messaggio.
+  const faced = () => a.chat.some((l) => l.marks?.some((m) => m.nick !== 'Loquace' && m.nick !== 'Silente'));
+  for (let i = 0; i < 2; i++) {
     a.send({ t: 'chat', text: 'Chi vince?' });
     await sleep(3100);
   }
-  check('un bot risponde', a.chat.at(-1).nick !== 'Loquace' && a.chat.length > 3, JSON.stringify(a.chat.slice(-3)));
+  check('un bot risponde, a parole o con una faccia', a.chat.length > 5 || faced(), JSON.stringify(a.chat.slice(-3)));
   a.send({ t: 'leave' });
 }
 

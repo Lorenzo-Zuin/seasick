@@ -14,6 +14,8 @@ const WORDS = (
 const STALE_MS = 10 * 60_000;
 /** Per quanto si tiene il posto a chi è stato mandato in una stanza e non è ancora entrato. */
 const HOLD_MS = 8_000;
+/** Posti liberi di una stanza, tolti quelli già promessi. */
+const SEATS = 'free - (SELECT COUNT(*) FROM held WHERE held.code = waiting.code) AS seats';
 
 /** Il porto: crea le stanze e tiene l'elenco di quelle pubbliche con posti liberi. */
 export class Port extends DurableObject<Env> {
@@ -39,14 +41,15 @@ export class Port extends DurableObject<Env> {
     const now = Date.now();
     sql.exec('DELETE FROM waiting WHERE seen < ?', now - STALE_MS);
     sql.exec('DELETE FROM held WHERE until < ?', now);
-    const row = sql
-      .exec<{ code: string }>(
-        `SELECT code, free - (SELECT COUNT(*) FROM held WHERE held.code = waiting.code) AS seats
-         FROM waiting WHERE mode = ? AND seats > 0 ORDER BY seats, seen LIMIT 1`,
-        mode,
-      )
-      .toArray()[0];
-    const code = row?.code ?? (await this.create(mode, true, true));
+    let code = '';
+    while (!code) {
+      const row = sql.exec<{ code: string }>(`SELECT code, ${SEATS} FROM waiting WHERE mode = ? AND seats > 0 ORDER BY seats, seen LIMIT 1`, mode).toArray()[0];
+      if (!row) break;
+      // Il conto dei posti lo decide la stanza: quello scritto qui può essere vecchio.
+      this.report(row.code, mode, await this.env.ROOMS.getByName(row.code).openSeats());
+      if (sql.exec(`SELECT ${SEATS} FROM waiting WHERE code = ? AND seats > 0`, row.code).toArray().length) code = row.code;
+    }
+    code ||= await this.create(mode, true, true);
     sql.exec('INSERT INTO held (code, until) VALUES (?, ?)', code, now + HOLD_MS);
     return code;
   }

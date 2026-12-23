@@ -2,7 +2,7 @@
 
 Battaglia navale in 3D da giocare online, in due o in tre, con sei flotte che si possono mescolare.
 Si gioca su https://seasick.lorenzozuin.com.
-Ogni flotta ha nove navi: una da 5 caselle, una da 4, tre da 3, due da 2 e due da 1. In partita c'è una chat, che sparisce con la stanza.
+Ogni flotta ha nove navi: una da 5 caselle, una da 4, tre da 3, due da 2 e due da 1. In partita c'è una chat con le reazioni, che sparisce con la stanza.
 
 ## Comandi
 

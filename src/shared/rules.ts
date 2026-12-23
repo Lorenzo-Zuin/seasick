@@ -20,6 +20,7 @@ export const FLEET: readonly { kind: Kind; size: number }[] = [
 export const KINDS = FLEET.map((f) => f.kind);
 export const STYLES: readonly StyleId[] = ['marina', 'pirati', 'paperelle', 'serenissima', 'galattica', 'buffet'];
 export const EMOTES = ['ciao', 'risata', 'pianto', 'rabbia', 'paura', 'cuore', 'pomodoro', 'nanna'] as const;
+export const isEmote = (id: unknown): id is string => (EMOTES as readonly unknown[]).includes(id);
 /** Easter egg che si vedono sullo schermo di tutta la stanza. */
 export const SHARED_EGGS = ['kraken', 'spritz', 'acquaalta', 'disco', 'cocco', 'papera', 'ufo'] as const;
 

@@ -5,7 +5,7 @@ import './style.css';
 import type { ErrorCode, GameEvent, Kind, PlayerView, RoomView, ScoreRow, ServerMsg, Ship, StyleId } from '../shared/types';
 import { FLEET, SIZE, STYLES, TURN_MS, cellIndex, cellName, parseFleet } from '../shared/rules';
 import { sound } from './audio';
-import { Chat } from './chat';
+import { Chat, faceButtons } from './chat';
 import { $, h, svg } from './dom';
 import { EGGS, discover, found, listen, season, wordEgg } from './eggs';
 import { flagSvg } from './flags';
@@ -183,8 +183,8 @@ class Game {
     this.stage?.setPads(p);
   }
 
-  private toast(text: string): void {
-    const el = h('div', {}, text);
+  private toast(text: string, className = ''): void {
+    const el = h('div', { className }, text);
     $('toasts').append(el);
     setTimeout(() => el.remove(), 4600);
   }
@@ -282,6 +282,7 @@ class Game {
     } else if (m.t === 'emote') this.bubble(m.by, m.id);
     else if (m.t === 'egg') this.cast(m.id, m.by);
     else if (m.t === 'chat') this.chat.add(m.line);
+    else if (m.t === 'mark') this.chat.mark(m.n, m.marks);
     else if (m.t === 'chatlog') this.chat.load(m.lines);
     else this.failed(m.code);
   }
@@ -712,7 +713,8 @@ class Game {
     if (!face) return;
     sound.play('pop');
     if (!li || this.screen !== 'playing') {
-      this.toast(`${this.player(by)?.nick ?? ''} ${face[0]}`);
+      // A chat aperta la faccia si legge già lì.
+      if (!this.chat.open) this.toast(`${this.player(by)?.nick ?? ''} ${face[0]}`);
       return;
     }
     const b = h('span', { className: 'bubble' }, face[0]);
@@ -875,13 +877,10 @@ class Game {
       list.hidden = !open;
       $('emote-btn').ariaExpanded = String(open);
     };
-    list.append(...Object.entries(EMOTE_FACES).map(([id, [face, label]]) => h('button', {
-      type: 'button', title: label, ariaLabel: label,
-      onclick: () => {
-        this.net.send({ t: 'emote', id });
-        toggle(false);
-      },
-    }, face)));
+    list.append(...faceButtons((id) => {
+      this.net.send({ t: 'emote', id });
+      toggle(false);
+    }));
     $('emote-btn').onclick = () => toggle(!!list.hidden);
 
     this.chat = new Chat({
@@ -892,10 +891,16 @@ class Game {
         const id = wordEgg(text);
         if (id) this.summon(id);
       },
-      resized: () => this.pads(),
-      peek: (l) => {
+      emote: (id) => this.net.send({ t: 'emote', id }),
+      mark: (n, id) => this.net.send({ t: 'mark', n, id }),
+      resized: () => {
+        // Chi apre la chat legge lì: gli avvisi dei messaggi non servono più.
+        if (this.chat?.open) for (const el of document.querySelectorAll('#toasts .from-chat')) el.remove();
+        this.pads();
+      },
+      peek: (text) => {
         sound.play('pop');
-        this.toast(`${l.nick}: ${l.text}`);
+        this.toast(text, 'from-chat');
       },
     });
 

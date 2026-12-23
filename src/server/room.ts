@@ -3,10 +3,10 @@ import type {
   ChatLine, ClientMsg, ErrorCode, GameEvent, Kind, Mode, Phase, PlayerView, RoomView, ServerMsg, Ship, Stats,
 } from '../shared/types';
 import {
-  CELLS, CHAT_GAP_MS, EMOTES, PLACE_MS, POINTS, SHARED_EGGS, SIZE, TURN_MS,
-  FLEET, afloat, botAim, cleanChat, cleanNick, inside, isSunk, parseFleet, randomFleet, resolveShot,
+  CELLS, CHAT_GAP_MS, PLACE_MS, POINTS, SHARED_EGGS, SIZE, TURN_MS,
+  FLEET, afloat, botAim, cleanChat, cleanNick, inside, isEmote, isSunk, parseFleet, randomFleet, resolveShot,
 } from '../shared/rules';
-import { botReply } from './chatter';
+import { botFace, botReply } from './chatter';
 import type { Env } from './index';
 
 interface Player {
@@ -60,6 +60,8 @@ const UNUSED_MS = 10 * 60_000;
 const AWAY_TURN_MS = 12_000;
 const MAX_MSG = 4096;
 const CHAT_KEEP = 60;
+/** Chi esce e rientra conta come una persona nuova: le reazioni su un messaggio vanno limitate. */
+const MARKS_KEEP = 12;
 const BOT_NICKS = ['Capitan Bullone', 'Nostromo Nando', 'Contessa Cozza', 'Mozzo Molla', 'Zia Triglia', 'Ammiraglio Alga'];
 
 const uuid = /^[0-9a-f-]{36}$/;
@@ -71,6 +73,7 @@ export class Room extends DurableObject<Env> {
   private chat: ChatLine[] = [];
   /** Contatori anti-raffica: basta tenerli in memoria. */
   private pace = new Map<string, number>();
+  private news: Promise<unknown> = Promise.resolve();
   private traffic = new WeakMap<WebSocket, { from: number; n: number }>();
 
   constructor(ctx: DurableObjectState, env: Env) {
@@ -79,7 +82,9 @@ export class Room extends DurableObject<Env> {
     void ctx.blockConcurrencyWhile(async () => {
       this.s = (await ctx.storage.get<State>('room')) ?? null;
       if (this.s?.phase === 'lobby') this.refit();
-      this.chat = (await ctx.storage.get<ChatLine[]>('chat')) ?? [];
+      // I messaggi salvati dalla versione precedente non hanno il numero.
+      this.chat = ((await ctx.storage.get<ChatLine[]>('chat')) ?? []).map((l, i) => ({ ...l, n: l.n ?? i + 1 }));
+      await this.recount();
     });
   }
 
@@ -92,6 +97,13 @@ export class Room extends DurableObject<Env> {
     };
     await this.save();
     return true;
+  }
+
+  /** Posti da offrire a chi cerca avversari: nessuno, se qui sono rimasti solo i posti di chi se n'è andato. */
+  openSeats(): number {
+    const s = this.s;
+    if (s?.phase !== 'lobby') return 0;
+    return !s.players.length || s.players.some((p) => !p.bot && p.goneAt === null) ? s.mode - s.players.length : 0;
   }
 
   async fetch(): Promise<Response> {
@@ -125,9 +137,9 @@ export class Room extends DurableObject<Env> {
       case 'fire':
         return this.onFire(ws, me, msg);
       case 'emote':
-        if ((EMOTES as readonly string[]).includes(msg.id) && this.allow(`e${me.id}`, 900)) {
-          this.send({ t: 'emote', by: me.id, id: msg.id });
-        }
+        if (!isEmote(msg.id) || !this.allow(`e${me.id}`, 900)) return;
+        this.send({ t: 'emote', by: me.id, id: msg.id });
+        await this.say(me, '', msg.id);
         return;
       case 'egg':
         if ((SHARED_EGGS as readonly string[]).includes(msg.id) && this.allow(`g${me.id}`, 6000)) {
@@ -136,6 +148,9 @@ export class Room extends DurableObject<Env> {
         return;
       case 'chat':
         return this.onChat(me, msg.text);
+      case 'mark':
+        if (isEmote(msg.id) && this.allow(`m${me.id}`, 250)) return this.mark(me, msg.n, msg.id);
+        return;
       case 'addBot':
         return this.onAddBot(me);
       case 'dropBot':
@@ -181,6 +196,8 @@ export class Room extends DurableObject<Env> {
       const wasGone = known.goneAt !== null;
       known.goneAt = null;
       s.emptyAt = null;
+      // Mentre mancava, il porto può aver tolto la stanza dall'elenco.
+      if (wasGone && s.phase === 'lobby') this.afterSeats();
       await this.commit(wasGone ? [{ t: 'back', id: known.id, nick: known.nick }] : []);
       return this.tell(ws, { t: 'chatlog', lines: this.chat });
     }
@@ -203,20 +220,34 @@ export class Room extends DurableObject<Env> {
   private async onChat(me: Player, raw: unknown): Promise<void> {
     const text = cleanChat(raw);
     if (!text || !this.allow(`c${me.id}`, CHAT_GAP_MS)) return;
-    await this.say(me, text);
-    // Ogni tanto un bot dice la sua.
+    const { n } = await this.say(me, text);
+    // Un bot dice la sua: di solito a parole, altrimenti con una faccia sul messaggio.
     const bots = this.s!.players.filter((p) => p.bot);
     const bot = bots[Math.floor(Math.random() * bots.length)];
-    if (!bot || Math.random() > 0.7 || !this.allow('chiacchiera', 3000)) return;
+    if (!bot || !this.allow('chiacchiera', 3000)) return;
+    const words = Math.random() < 0.7;
     setTimeout(() => {
-      if (this.s?.players.includes(bot)) void this.say(bot, botReply(text));
+      if (!this.s?.players.includes(bot)) return;
+      void (words ? this.say(bot, botReply(text)) : this.mark(bot, n, botFace()));
     }, 1100 + Math.random() * 1200);
   }
 
-  private async say(p: Player, text: string): Promise<void> {
-    const line: ChatLine = { by: p.id, nick: p.nick, flag: p.flag, text };
+  private async say(p: Player, text: string, emote?: string): Promise<ChatLine> {
+    const line: ChatLine = { n: (this.chat.at(-1)?.n ?? 0) + 1, by: p.id, nick: p.nick, flag: p.flag, text, emote };
     this.chat = [...this.chat, line].slice(-CHAT_KEEP);
     this.send({ t: 'chat', line });
+    await this.ctx.storage.put('chat', this.chat);
+    return line;
+  }
+
+  /** La stessa faccia una seconda volta toglie la reazione, una diversa la sostituisce. */
+  private async mark(p: Player, n: number, id: string): Promise<void> {
+    const line = this.chat.find((l) => l.n === n);
+    if (!line || line.emote) return;
+    const had = line.marks?.find((m) => m.by === p.id);
+    const others = (line.marks ?? []).filter((m) => m !== had);
+    line.marks = had?.id === id ? others : [...others, { by: p.id, nick: p.nick, id }].slice(-MARKS_KEEP);
+    this.send({ t: 'mark', n, marks: line.marks });
     await this.ctx.storage.put('chat', this.chat);
   }
 
@@ -257,8 +288,14 @@ export class Room extends DurableObject<Env> {
     if (s.phase === 'lobby') s.deadline = full ? (s.deadline ?? Date.now() + PLACE_MS) : null;
     if (s.open) {
       const free = s.phase === 'lobby' && s.players.length ? s.mode - s.players.length : 0;
-      this.ctx.waitUntil(this.env.PORT.getByName('porto').report(s.code, s.mode, free));
+      this.tellPort(s, free);
     }
+  }
+
+  /** Un avviso alla volta: se più persone escono insieme, l'ultimo conto dei posti deve arrivare per ultimo. */
+  private tellPort({ code, mode }: State, free: number): void {
+    this.news = this.news.then(() => this.env.PORT.getByName('porto').report(code, mode, free)).catch(() => {});
+    this.ctx.waitUntil(this.news);
   }
 
   private async drop(id: string): Promise<void> {
@@ -283,12 +320,22 @@ export class Room extends DurableObject<Env> {
     return this.commit([{ t: 'away', id: me.id, nick: me.nick }]);
   }
 
+  /** Dopo un riavvio del server nessuno avvisa di chi non è più collegato: senza questo controllo resterebbe seduto per sempre. */
+  private async recount(): Promise<void> {
+    const here = new Set(this.ctx.getWebSockets().map((ws) => this.idOf(ws)));
+    for (const p of this.s?.players ?? []) if (!p.bot && !here.has(p.id)) await this.gone(p);
+  }
+
   private async onGone(ws: WebSocket): Promise<void> {
-    const s = this.s;
     const id = this.idOf(ws);
     ws.serializeAttachment(null);
-    const me = s?.players.find((p) => p.id === id);
-    if (!s || !me || me.goneAt !== null) return;
+    const me = this.s?.players.find((p) => p.id === id);
+    if (me) await this.gone(me);
+  }
+
+  private async gone(me: Player): Promise<void> {
+    const s = this.s!;
+    if (me.goneAt !== null) return;
     me.goneAt = Date.now();
     if (s.players.every((p) => p.bot || p.goneAt !== null)) s.emptyAt = Date.now();
     if (s.phase === 'playing' && s.turn === me.id && s.deadline) {
@@ -484,7 +531,8 @@ export class Room extends DurableObject<Env> {
 
     if (s.emptyAt !== null && now >= s.emptyAt + EMPTY_MS) {
       for (const ws of this.ctx.getWebSockets()) ws.close(1001, 'closed');
-      if (s.open) await this.env.PORT.getByName('porto').report(s.code, s.mode, 0);
+      if (s.open) this.tellPort(s, 0);
+      await this.news;
       this.s = null;
       this.chat = [];
       await this.ctx.storage.deleteAll();

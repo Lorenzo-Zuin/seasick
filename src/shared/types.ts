@@ -88,10 +88,22 @@ export interface RoomView {
 
 /** Un messaggio della stanza. Il nome resta scritto anche se poi chi l'ha mandato se ne va. */
 export interface ChatLine {
+  /** Numero progressivo nella stanza: serve a dire a quale messaggio si reagisce. */
+  n: number;
   by: string;
   nick: string;
   flag: number;
+  /** Vuoto quando il messaggio è una reazione mandata a tutti. */
   text: string;
+  emote?: string;
+  marks?: Mark[];
+}
+
+/** Reazione a un messaggio. Ognuno ne ha una sola per messaggio. */
+export interface Mark {
+  by: string;
+  nick: string;
+  id: string;
 }
 
 export type ClientMsg =
@@ -101,6 +113,7 @@ export type ClientMsg =
   | { t: 'emote'; id: string }
   | { t: 'egg'; id: string }
   | { t: 'chat'; text: string }
+  | { t: 'mark'; n: number; id: string }
   | { t: 'addBot' }
   | { t: 'dropBot'; id: string }
   | { t: 'rematch' }
@@ -111,6 +124,8 @@ export type ServerMsg =
   | { t: 'emote'; by: string; id: string }
   | { t: 'egg'; by: string; id: string }
   | { t: 'chat'; line: ChatLine }
+  /** Tutte le reazioni rimaste sul messaggio n. */
+  | { t: 'mark'; n: number; marks: Mark[] }
   /** Tutta la conversazione, mandata a chi entra o rientra. */
   | { t: 'chatlog'; lines: ChatLine[] }
   | { t: 'error'; code: ErrorCode };
