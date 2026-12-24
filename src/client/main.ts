@@ -2,16 +2,16 @@ import '@fontsource/shrikhand/latin-400.css';
 import '@fontsource/shrikhand/latin-ext-400.css';
 import '@fontsource-variable/gabarito/index.css';
 import './style.css';
-import type { Best, ErrorCode, GameEvent, Kind, MoveId, PlayerView, RoomView, ScoreRow, ServerMsg, Ship, StyleId } from '../shared/types';
-import { FLEET, SIZE, STYLES, TURN_MS, cellIndex, cellName, parseFleet } from '../shared/rules';
+import type { Best, ErrorCode, GameEvent, Kind, MoveId, PlayerView, RoomView, ScoreRow, ServerMsg, Ship, Side, StyleId } from '../shared/types';
+import { FLEET, SIZE, STYLES, TURN_MS, cellIndex, cellName, fleetOf, parseFleet } from '../shared/rules';
 import { rude } from '../shared/names';
-import { FLAGSHIP, MOVE_OF, chainCells, decoyFits, sonarCells, winsNeeded } from '../shared/moves';
+import { MOVE_OF, chainCells, decoyFits, flagship, sonarCells, winsNeeded } from '../shared/moves';
 import { sound } from './audio';
 import { Chat, faceButtons } from './chat';
 import { $, h, svg } from './dom';
 import { EGGS, discover, found, listen, season, wordEgg } from './eggs';
 import { flagSvg } from './flags';
-import { MOVES, chainText, goText, howText, quackText, shoutOf, skipText, tell } from './moves';
+import { MOVES, chainText, goText, howText, quackText, shoutOf, skipText, tell, whatOf } from './moves';
 import { Notice } from './notice';
 import { PHOTO_SIZE, describe, makePostcard } from './postcard';
 import { Crowded, Net, askRoom, type Link } from './net';
@@ -128,6 +128,9 @@ class Game {
     const me = all.findIndex((p) => p.id === this.room!.you);
     return all.map((_, i) => all[(me + i) % all.length]);
   }
+  private get side(): Side {
+    return this.room?.side ?? SIZE;
+  }
   private get foes(): PlayerView[] {
     return this.seats.filter((p) => p.id !== this.room!.you && !p.out);
   }
@@ -141,7 +144,7 @@ class Game {
   /** La mossa speciale c'è ancora: non è stata usata e la nave che la porta è a galla. */
   private get canMove(): boolean {
     const me = this.me;
-    return !!me?.move && !me.moved && me.afloat.includes(FLAGSHIP);
+    return !!me?.move && !me.moved && me.afloat.includes(flagship(fleetOf(this.side)).kind);
   }
 
   private loadStyles(): Record<Kind, StyleId> {
@@ -274,10 +277,11 @@ class Game {
   private async ask(kind: 'quick' | 'rooms', bots = false, retries = kind === 'quick' ? 3 : 0): Promise<void> {
     if (!this.polite()) return;
     const mode = $<HTMLFormElement>('play').querySelector<HTMLInputElement>('[name=mode]:checked')!.value === '3' ? 3 : 2;
+    const side = $<HTMLFormElement>('play').querySelector<HTMLInputElement>('[name=side]:checked')!.value === '5' ? 5 : 10;
     const buttons = [...document.querySelectorAll<HTMLButtonElement>('#play button')];
     buttons.forEach((b) => (b.disabled = true));
     try {
-      const code = await askRoom(kind, mode);
+      const code = await askRoom(kind, mode, side);
       this.wantBots = bots ? mode - 1 : 0;
       this.enter(code, retries);
     } catch (e) {
@@ -454,7 +458,7 @@ class Game {
     sound.play('balena');
     for (let i = 0; i < 12; i++) {
       const a = (i / 12) * Math.PI * 2;
-      setTimeout(() => this.stage.fx.splash(b.cell(4.5 + Math.cos(a) * 6.2, 4.5 + Math.sin(a) * 6.2), 1.7), i * 70);
+      setTimeout(() => this.stage.fx.splash(b.around(Math.cos(a) * (b.half + 1.2), Math.sin(a) * (b.half + 1.2)), 1.7), i * 70);
     }
   }
 
@@ -464,7 +468,7 @@ class Game {
     this.show('lobby');
     this.stage.view('place', 0);
     this.stage.setRoom(this.room!);
-    const saved = parseFleet(this.me?.ships);
+    const saved = parseFleet(this.me?.ships, this.side);
     if (this.fleet.length || !saved) this.fleet = this.stage.shuffle((k) => this.styles[k]);
     else {
       this.fleet = saved.map((s) => ({ ...s, style: this.styles[s.kind] }));
@@ -496,7 +500,7 @@ class Game {
   private renderFleet(): void {
     const ready = !!this.me?.ready;
     $('fleet').replaceChildren(
-      ...FLEET.map(({ kind, size }) => {
+      ...fleetOf(this.side).map(({ kind, size }) => {
         const style = this.styles[kind];
         const step = (d: number) => () => {
           this.picked = kind;
@@ -561,13 +565,13 @@ class Game {
     const sets = this.seats.map((p) => p.sets);
     const score = sets.some(Boolean) ? ` Finora: ${this.scoreText()}.` : '';
     const best = room.best === 1 ? '' : room.mode === 2 ? `Vince chi arriva a ${winsNeeded(room.best)} partite su ${room.best}. ` : `Vince chi arriva a ${winsNeeded(room.best)} vittorie. `;
-    $('rules-text').textContent = edit ? score.trim() : `${best}${room.moves ? 'Con le mosse speciali.' : 'Senza mosse speciali.'}${score}`;
+    $('rules-text').textContent = edit ? score.trim() : `${room.side === 5 ? 'Mare piccolo, 5 × 5. ' : ''}${best}${room.moves ? 'Con le mosse speciali.' : 'Senza mosse speciali.'}${score}`;
     $('rules-text').hidden = !$('rules-text').textContent;
 
-    const move = MOVES[MOVE_OF[this.styles[FLAGSHIP]]];
+    const move = MOVES[MOVE_OF[this.styles[flagship(fleetOf(room.side)).kind]]];
     const box = $('my-move');
     box.hidden = !room.moves;
-    box.replaceChildren(svg(move.icon), h('p', {}, h('b', {}, move.name), ` ${move.what}`));
+    box.replaceChildren(svg(move.icon), h('p', {}, h('b', {}, move.name), ` ${whatOf(MOVE_OF[this.styles[flagship(fleetOf(room.side)).kind]], room.side)}`));
   }
 
   private setRules(): void {
@@ -624,7 +628,7 @@ class Game {
     }
     if (ev.missStreak > 0 && ev.missStreak % 7 === 0) {
       const b = this.stage.boardOf(ev.by);
-      if (b) this.stage.ambient.glasses(b.cell(4.5, 4.5));
+      if (b) this.stage.ambient.glasses(b.around());
       this.toast(`Sette tiri a vuoto: un paio di occhiali per ${by.nick}.`);
       if (mine) this.egg('ottico');
     }
@@ -715,7 +719,7 @@ class Game {
     $('cards').replaceChildren(...this.seats.map((p) => {
       const mine = p.id === room.you;
       const cls = [room.turn === p.id && 'turn', this.choosing && p.id === this.target && 'aim', p.out && 'out', !p.connected && 'off'].filter(Boolean).join(' ');
-      const pips = h('span', { className: 'pips' }, ...FLEET.map(({ kind, size }) => {
+      const pips = h('span', { className: 'pips' }, ...fleetOf(this.side).map(({ kind, size }) => {
         const ship = h('span', { className: p.afloat.includes(kind) ? '' : 'sunk' }, ...Array.from({ length: size }, () => h('i')));
         ship.style.flexGrow = String(size);
         return ship;
@@ -744,18 +748,18 @@ class Game {
     const spent = using || !this.canMove;
     btn.className = this.arming ? 'armed' : spent ? 'spent' : this.myTurn ? 'ready' : '';
     btn.replaceChildren(svg(this.arming ? '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>' : MOVES[id].icon), h('span', {}, this.arming ? 'Annulla' : MOVES[id].name));
-    btn.title = MOVES[id].what;
+    btn.title = whatOf(id, this.side);
     btn.ariaLabel = this.arming ? `Annulla: ${MOVES[id].name}` : `Mossa speciale: ${MOVES[id].name}${spent ? ', non più disponibile' : ''}`;
   }
 
   private pressMove(): void {
     const me = this.me;
     if (!me?.move) return;
-    const { name, what } = MOVES[me.move];
+    const { name } = MOVES[me.move];
     if (this.arming) this.arm(null);
     else if (me.moved) this.toast(`${name}: già usata in questa partita.`);
-    else if (!this.canMove) this.toast(`${name}: affondata insieme alla nave da cinque.`);
-    else if (!this.myTurn || this.busy) this.toast(`${name}. ${what} Si usa nel proprio turno, una volta sola.`);
+    else if (!this.canMove) this.toast(`${name}: affondata insieme alla nave più lunga.`);
+    else if (!this.myTurn || this.busy) this.toast(`${name}. ${whatOf(me.move, this.side)} Si usa nel proprio turno, una volta sola.`);
     else this.arm(me.move);
   }
 
@@ -813,7 +817,7 @@ class Game {
     } else if (!this.aim) return;
     else if (id === 'esca' && !decoyFits(me.ships, me.shots, x, y)) return no('Lì non galleggia: serve una casella libera del tuo mare.');
     else if (id === 'abbuffata' && foe.shots[cellIndex(x, y)] !== '.') return no(`In ${cellName(x, y)} hai già sparato. Scegli un’altra casella.`);
-    else if (id === 'catena' && chainCells(x, y, this.upright).every((c) => foe.shots[c] !== '.')) return no('Lì hai già sparato dappertutto.');
+    else if (id === 'catena' && chainCells(x, y, this.upright, this.side).every((c) => foe.shots[c] !== '.')) return no('Lì hai già sparato dappertutto.');
 
     if (id === 'marea') {
       const { kind, x: mx, y: my, vertical } = this.moving!;
@@ -901,7 +905,7 @@ class Game {
 
   private renderAim(): void {
     const id = this.arming;
-    const cells = !this.aim ? null : id === 'sonar' ? sonarCells(...this.aim) : id === 'catena' ? chainCells(...this.aim, this.upright) : null;
+    const cells = !this.aim ? null : id === 'sonar' ? sonarCells(...this.aim, this.side) : id === 'catena' ? chainCells(...this.aim, this.upright, this.side) : null;
     this.stage.setAim(this.aim, cells);
     const fire = $('fire');
     // Raggio e marea non hanno una casella da cliccare: il pulsante serve anche con il mouse.
@@ -1006,7 +1010,7 @@ class Game {
   private cast(id: string, by: string): void {
     const a = this.stage.ambient;
     const mine = !by || by === this.room?.you;
-    const at = this.stage.boards.length ? this.stage.boards[this.stage.aimBoard > 0 ? this.stage.aimBoard : 0].cell(4.5, 4.5) : this.stage.mine?.cell(4.5, 4.5);
+    const at = this.stage.boards.length ? this.stage.boards[this.stage.aimBoard > 0 ? this.stage.aimBoard : 0].around() : this.stage.mine?.around();
     if (id === 'kraken') {
       if (at) a.kraken(at);
       else a.kraken(this.stage.ocean.mesh.position.clone());
@@ -1243,10 +1247,12 @@ class Game {
       const d = move[e.key];
       if (d) {
         e.preventDefault();
-        const [x, y] = this.aim ?? [4, 4];
+        const { side } = this;
+        const mid = Math.floor((side - 1) / 2);
+        const [x, y] = this.aim ?? [mid, mid];
         // Oltre il bordo laterale si passa al mare dell'altro avversario.
-        if (this.choosing && this.arming !== 'esca' && (x + d[0] < 0 || x + d[0] >= SIZE)) this.setTarget(this.foes.find((p) => p.id !== this.target)!.id);
-        this.aim = [(x + d[0] + SIZE) % SIZE, (y + d[1] + SIZE) % SIZE];
+        if (this.choosing && this.arming !== 'esca' && (x + d[0] < 0 || x + d[0] >= side)) this.setTarget(this.foes.find((p) => p.id !== this.target)!.id);
+        this.aim = [(x + d[0] + side) % side, (y + d[1] + side) % side];
         this.renderAim();
         this.say(`Mira in ${cellName(...this.aim)}${this.choosing && this.arming !== 'esca' ? `, mare di ${this.player(this.target)?.nick}` : ''}. Invio per ${this.arming ? 'confermare' : 'sparare'}.`);
       } else if (e.key === 'Enter' && this.aim && document.activeElement === document.body) this.shoot(this.aim);

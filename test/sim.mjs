@@ -9,7 +9,9 @@ const WS = BASE.replace(/^http/, 'ws');
 const KINDS = ['ammiraglia', 'corazzata', 'incrociatore', 'sottomarino', 'fregata', 'motovedetta', 'rimorchiatore', 'scialuppa', 'canotto'];
 const SIZES = [5, 4, 3, 3, 3, 2, 2, 1, 1];
 const STYLES = ['marina', 'pirati', 'paperelle', 'serenissima', 'galattica'];
-const fleet = () => KINDS.map((kind, i) => ({ kind, x: 0, y: i, vertical: false, style: STYLES[i % STYLES.length] }));
+const SMALL = ['incrociatore', 'motovedetta', 'rimorchiatore', 'scialuppa'];
+const fleetFor = (side) => (side === 5 ? SMALL : KINDS).map((kind, i) => ({ kind, x: 0, y: i, vertical: false, style: STYLES[i % STYLES.length] }));
+const fleet = () => fleetFor(10);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failures = 0;
 /** Un numero diverso a ogni esecuzione, per non confondere i nomi con quelli già in classifica. */
@@ -45,7 +47,7 @@ class Client {
         this.events.push(...m.ev);
         for (const p of m.room.players) {
           if (p.id === m.room.you || m.room.phase === 'over') continue;
-          if (p.ships.length !== KINDS.length - p.afloat.length) this.leaks++;
+          if (p.ships.length !== (m.room.side === 5 ? SMALL : KINDS).length - p.afloat.length) this.leaks++;
         }
         if (/token|"lid"/.test(data)) this.leaks++;
       }
@@ -73,7 +75,7 @@ class Client {
   }
 }
 
-const ships = new Set(fleet().flatMap((f, i) => Array.from({ length: SIZES[i] }, (_, x) => f.y * 10 + x)));
+const cellsOf = (side) => new Set(fleetFor(side).flatMap((f) => Array.from({ length: SIZES[KINDS.indexOf(f.kind)] }, (_, x) => f.y * 10 + x)));
 
 /** Chi manda messaggi a raffica viene scollegato, e la stanza continua per gli altri. */
 async function flood() {
@@ -90,6 +92,7 @@ async function flood() {
 }
 
 async function playOut(clients) {
+  const ships = cellsOf(clients[0].room.side);
   for (let n = 0; n < 400; n++) {
     const now = clients.find((c) => c.room.turn && c.room.turn === c.room.you);
     if (!now) {
@@ -110,9 +113,10 @@ async function playOut(clients) {
   return clients[0].room.phase === 'over';
 }
 
-async function match(mode) {
-  const { code } = await post('/api/rooms', { mode });
-  const cs = Array.from({ length: mode }, (_, i) => new Client(`Prova ${mode}${i} ${RUN}`));
+async function match(mode, side = 10) {
+  const fleet = () => fleetFor(side);
+  const { code } = await post('/api/rooms', { mode, side });
+  const cs = Array.from({ length: mode }, (_, i) => new Client(`Prova ${mode}${side === 5 ? 'p' : ''}${i} ${RUN}`));
   for (const c of cs) await c.connect(code);
   await Promise.all(cs.map((c) => c.until(() => c.room?.players.length === mode, 'stanza piena')));
   check('conto alla rovescia del posizionamento', cs[0].room.msLeft > 80000);
@@ -145,7 +149,7 @@ async function match(mode) {
   await on.until(() => on.events.some((e) => e.t === 'away'), 'disconnessione');
   await idle.connect(code);
   await on.until(() => on.events.some((e) => e.t === 'back'), 'ritorno');
-  check('riconnessione con le proprie navi', (await idle.until(() => idle.me?.ships.length === KINDS.length, 'navi')) && idle.room.phase === 'playing');
+  check('riconnessione con le proprie navi', (await idle.until(() => idle.me?.ships.length === fleet().length, 'navi')) && idle.room.phase === 'playing');
 
   const done = await playOut(cs);
   check('partita conclusa', done);
@@ -203,6 +207,8 @@ async function quick() {
   await q1.until(() => q1.room, 'ingresso');
   await sleep(200);
   const b = await post('/api/quick', { mode: 2 });
+  const small = await post('/api/quick', { mode: 2, side: 5 });
+  check('partita veloce: chi cerca il mare piccolo va altrove', small.code !== a.code);
   check('partita veloce: stessa stanza', a.code === b.code, `${a.code} ${b.code}`);
   await q2.connect(b.code);
   await q2.until(() => q2.room?.players.length === 2, 'coppia');
@@ -214,10 +220,10 @@ async function quick() {
 }
 
 /** Molti giocatori cercano avversari nello stesso momento ed entrano con ritardi diversi. */
-async function crowd(mode, n) {
+async function crowd(mode, n, side = 10) {
   const cs = Array.from({ length: n }, (_, i) => new Client(`Folla ${i}`));
   await Promise.all(cs.map(async (c) => {
-    c.code = (await post('/api/quick', { mode })).code;
+    c.code = (await post('/api/quick', { mode, side })).code;
     await sleep(Math.random() * 1200);
     await c.connect(c.code);
     await c.until(() => c.room || c.closed, 'ingresso nella folla');
@@ -422,6 +428,8 @@ async function moves() {
 const PARTS = {
   '1v1': () => match(2),
   '1v1v1': () => match(3),
+  piccolo: () => match(2, 5),
+  piccolo3: () => match(3, 5),
   calma: paced,
   veloce: async () => {
     await quick();

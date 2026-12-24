@@ -42,12 +42,15 @@ export default {
     if ((pathname === '/api/quick' || pathname === '/api/rooms') && req.method === 'POST') {
       const { success } = await env.LIMITER.limit({ key: ip });
       if (!success) return json({ error: 'slow down' }, 429);
-      const body = (await req.json().catch(() => null)) as { mode?: unknown; again?: unknown } | null;
+      const body = (await req.json().catch(() => null)) as { mode?: unknown; side?: unknown; again?: unknown } | null;
       if (body?.mode !== 2 && body?.mode !== 3) return json({ error: 'mode' }, 400);
+      // Una pagina aperta prima del mare piccolo non manda la misura.
+      const side = body.side ?? 10;
+      if (side !== 5 && side !== 10) return json({ error: 'side' }, 400);
       const mode: Mode = body.mode;
       const port = env.PORT.getByName('porto');
       const code =
-        pathname === '/api/quick' ? await port.quick(mode) : await port.create(mode, false, body.again !== false);
+        pathname === '/api/quick' ? await port.quick(mode, side) : await port.create(mode, side, false, body.again !== false);
       return json({ code });
     }
 

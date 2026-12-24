@@ -1,11 +1,13 @@
 export type Mode = 2 | 3;
+/** Caselle per lato del mare. */
+export type Side = 5 | 10;
 export type Phase = 'lobby' | 'playing' | 'over';
 
 export type Kind =
   | 'ammiraglia' | 'corazzata' | 'incrociatore' | 'sottomarino' | 'fregata'
   | 'motovedetta' | 'rimorchiatore' | 'scialuppa' | 'canotto';
 export type StyleId = 'marina' | 'pirati' | 'paperelle' | 'serenissima' | 'galattica' | 'buffet';
-/** Mossa speciale: una per partita, decisa dallo stile della nave da cinque. */
+/** Mossa speciale: una per partita, decisa dallo stile della nave più lunga. */
 export type MoveId = 'sonar' | 'catena' | 'esca' | 'marea' | 'raggio' | 'abbuffata';
 
 export interface Ship {
@@ -104,7 +106,7 @@ export interface PlayerView {
   connected: boolean;
   ready: boolean;
   out: boolean;
-  /** 100 caratteri: '.' ignoto, 'o' acqua, 'x' colpito, '#' affondato, 'q' papera esca scoperta. */
+  /** 100 caratteri: '.' ignoto, 'o' acqua, 'x' colpito, '#' affondato, 'q' papera esca scoperta, ' ' fuori dal mare piccolo. */
   shots: string;
   afloat: Kind[];
   /** Le proprie navi, oppure quelle affondate degli altri; tutte a fine partita. */
@@ -128,6 +130,7 @@ export interface PlayerView {
 export interface RoomView {
   code: string;
   mode: Mode;
+  side: Side;
   open: boolean;
   again: boolean;
   phase: Phase;
@@ -176,7 +179,7 @@ export type ClientMsg =
   | { t: 'join'; token: string; lid: string; nick: string }
   | { t: 'fleet'; ships: Ship[]; ready: boolean }
   | { t: 'fire'; target: string; x: number; y: number }
-  /** La mossa la decide la nave da cinque; servono solo i dati che riguardano quella. */
+  /** La mossa la decide la nave più lunga; servono solo i dati che riguardano quella. */
   | { t: 'move'; target?: string; x?: number; y?: number; vertical?: boolean; kind?: Kind }
   | { t: 'rules'; moves: boolean; best: Best }
   | { t: 'emote'; id: string }

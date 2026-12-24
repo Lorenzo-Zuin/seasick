@@ -1,4 +1,4 @@
-import type { ClientMsg, ServerMsg } from '../shared/types';
+import type { ClientMsg, ServerMsg, Side } from '../shared/types';
 
 const keep = (store: Storage, key: string): string => {
   let id = store.getItem(key);
@@ -79,8 +79,8 @@ export class Net {
 /** Il server ha contato troppe richieste da questo indirizzo. */
 export class Crowded extends Error {}
 
-export async function askRoom(kind: 'quick' | 'rooms', mode: 2 | 3): Promise<string> {
-  const r = await fetch(`/api/${kind}`, { method: 'POST', body: JSON.stringify({ mode }), headers: { 'content-type': 'application/json' } });
+export async function askRoom(kind: 'quick' | 'rooms', mode: 2 | 3, side: Side): Promise<string> {
+  const r = await fetch(`/api/${kind}`, { method: 'POST', body: JSON.stringify({ mode, side }), headers: { 'content-type': 'application/json' } });
   if (r.status === 429) throw new Crowded();
   if (!r.ok) throw new Error(String(r.status));
   return ((await r.json()) as { code: string }).code;

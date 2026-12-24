@@ -1,13 +1,13 @@
 import { DurableObject } from 'cloudflare:workers';
 import type {
-  Best, ChatLine, ClientMsg, Echo, ErrorCode, GameEvent, Held, Kind, Lucky, Mode, MoveId, Phase, PlayerView, RoomView, ServerMsg, Ship, Stats, StyleId,
+  Best, ChatLine, ClientMsg, Echo, ErrorCode, GameEvent, Held, Kind, Lucky, Mode, MoveId, Phase, PlayerView, RoomView, ServerMsg, Ship, Side, Stats, StyleId,
 } from '../shared/types';
 import {
-  CELLS, CHAT_GAP_MS, PLACE_MS, POINTS, SHARED_EGGS, SIZE, TURN_MS,
-  FLEET, afloat, cellIndex, cleanChat, inside, isEmote, isSunk, parseFleet, randomFleet, resolveShot, shipCells, sizeOf,
+  CHAT_GAP_MS, OUT, PLACE_MS, POINTS, SHARED_EGGS, SIZE, SMALL, TURN_MS,
+  afloat, cellIndex, cleanChat, emptySea, fleetOf, inside, isEmote, isSunk, parseFleet, randomFleet, resolveShot, shipCells, sizeOf,
 } from '../shared/rules';
 import {
-  FEAST, FLAGSHIP, TIDE_WASH, chainCells, decoyFits, hasFlagship, moveOf, sonarCells, sonarCenter, tideFits, unmask, winsNeeded,
+  FEAST, chainCells, decoyFits, flagship, hasFlagship, moveOf, sonarCells, sonarCenter, tideFits, tideWash, unmask, winsNeeded,
 } from '../shared/moves';
 import { decentNick } from '../shared/names';
 import { aimAt, botMove, type Choice } from './bot';
@@ -51,6 +51,7 @@ interface Player {
 interface State {
   code: string;
   mode: Mode;
+  side: Side;
   open: boolean;
   again: boolean;
   phase: Phase;
@@ -103,10 +104,9 @@ const MARKS_KEEP = 12;
 const BOT_NICKS = ['Capitan Bullone', 'Nostromo Nando', 'Contessa Cozza', 'Mozzo Molla', 'Zia Triglia', 'Ammiraglio Alga'];
 
 const uuid = /^[0-9a-f-]{36}$/;
-const emptyShots = '.'.repeat(CELLS);
 /** Tutto quello che riparte da capo a ogni partita. */
-const fresh = () => ({
-  shots: emptyShots, out: false, place: 0, points: 0, stats: { fired: 0, hits: 0, sunk: 0 },
+const fresh = (side: Side) => ({
+  shots: emptySea(side), out: false, place: 0, points: 0, stats: { fired: 0, hits: 0, sunk: 0 },
   used: false, decoy: null, held: null, spare: 0, echo: null,
 });
 
@@ -130,7 +130,7 @@ export class Room extends DurableObject<Env> {
       // Le stanze aperte con la versione precedente finiscono con le regole che avevano.
       this.s = saved
         ? {
-          ...saved, moves: saved.moves ?? false, best: saved.best ?? 1, champion: saved.champion ?? null, starter: saved.starter ?? null, lucky: saved.lucky ?? null,
+          ...saved, side: saved.side ?? SIZE, moves: saved.moves ?? false, best: saved.best ?? 1, champion: saved.champion ?? null, starter: saved.starter ?? null, lucky: saved.lucky ?? null,
           startedAt: saved.startedAt ?? 0, leastMs: saved.leastMs ?? 0,
           players: saved.players.map((p) => ({ ...p, sets: p.sets ?? 0, used: p.used ?? false, decoy: p.decoy ?? null, held: p.held ?? null, spare: p.spare ?? 0, echo: p.echo ?? null })),
         }
@@ -143,10 +143,10 @@ export class Room extends DurableObject<Env> {
   }
 
   /** Prepara una stanza nuova. Restituisce false se il codice è già in uso. */
-  async init(code: string, mode: Mode, open: boolean, again: boolean): Promise<boolean> {
+  async init(code: string, mode: Mode, side: Side, open: boolean, again: boolean): Promise<boolean> {
     if (this.s) return false;
     this.s = {
-      code, mode, open, again, phase: 'lobby', host: '', seq: 0, match: 0, ranked: true, players: [],
+      code, mode, side, open, again, phase: 'lobby', host: '', seq: 0, match: 0, ranked: true, players: [],
       turn: null, deadline: null, botAt: null, winner: null, fired: 0, startedAt: 0, leastMs: 0, emptyAt: Date.now() + UNUSED_MS - EMPTY_MS,
       moves: true, best: 1, champion: null, starter: null, lucky: null,
     };
@@ -335,16 +335,20 @@ export class Room extends DurableObject<Env> {
     const flag = [0, 1, 2].find((f) => s.players.every((p) => p.flag !== f))!;
     const p: Player = {
       id: `p${++s.seq}`, token: '', lid: '', nick: name, flag, bot, ready: bot, goneAt: null,
-      ships: randomFleet(), idle: 0, hitStreak: 0, missStreak: 0, total: 0, wins: 0, again: bot, sets: 0, ...fresh(),
+      ships: this.anyFleet(), idle: 0, hitStreak: 0, missStreak: 0, total: 0, wins: 0, again: bot, sets: 0, ...fresh(s.side),
     };
     s.players.push(p);
     this.newSeries();
     return p;
   }
 
+  private anyFleet(): Ship[] {
+    return randomFleet(undefined, undefined, this.s!.side);
+  }
+
   /** Una stanza nata con una versione precedente può avere flotte incomplete: si rifanno prima di giocare. */
   private refit(): void {
-    for (const p of this.s!.players) if (p.ships.length !== FLEET.length) p.ships = randomFleet();
+    for (const p of this.s!.players) if (p.ships.length !== fleetOf(this.s!.side).length) p.ships = this.anyFleet();
   }
 
   private onAddBot(me: Player): Promise<void> {
@@ -370,8 +374,8 @@ export class Room extends DurableObject<Env> {
   }
 
   /** Un avviso alla volta: se più persone escono insieme, l'ultimo conto dei posti deve arrivare per ultimo. */
-  private tellPort({ code, mode }: State, free: number): void {
-    this.news = this.news.then(() => this.env.PORT.getByName('porto').report(code, mode, free)).catch(() => {});
+  private tellPort({ code, mode, side }: State, free: number): void {
+    this.news = this.news.then(() => this.env.PORT.getByName('porto').report(code, mode, side, free)).catch(() => {});
     this.ctx.waitUntil(this.news);
   }
 
@@ -426,7 +430,7 @@ export class Room extends DurableObject<Env> {
 
   private onFleet(ws: WebSocket, me: Player, raw: unknown, ready: boolean): Promise<void> {
     if (this.s!.phase !== 'lobby') return Promise.resolve();
-    const ships = parseFleet(raw);
+    const ships = parseFleet(raw, this.s!.side);
     if (!ships) {
       this.tell(ws, { t: 'error', code: 'bad-fleet' });
       return Promise.resolve();
@@ -468,7 +472,7 @@ export class Room extends DurableObject<Env> {
     s.winner = null;
     s.lucky = null;
     s.ranked = s.players.every((p) => !p.bot);
-    for (const p of s.players) Object.assign(p, { idle: 0, hitStreak: 0, missStreak: 0, again: p.bot }, fresh());
+    for (const p of s.players) Object.assign(p, { idle: 0, hitStreak: 0, missStreak: 0, again: p.bot }, fresh(s.side));
     this.afterSeats();
     this.giveTurn(s.players.find((p) => p.id === s.starter) ?? s.players[Math.floor(Math.random() * s.players.length)], 2500);
     return true;
@@ -529,7 +533,7 @@ export class Room extends DurableObject<Env> {
     const s = this.s!;
     if (!s.moves || me.used || !hasFlagship(me.ships, me.shots)) return null;
     const { x = NaN, y = NaN, vertical = false } = msg;
-    const cell = Number.isInteger(x) && Number.isInteger(y) && inside(x, y);
+    const cell = Number.isInteger(x) && Number.isInteger(y) && inside(x, y) && me.shots[cellIndex(x, y)] !== OUT;
     const target = s.players.find((p) => p.id === msg.target && p !== me && !p.out);
     const done = (more: Partial<Extract<GameEvent, { t: 'move' }>> = {}): GameEvent => {
       me.used = true;
@@ -541,8 +545,8 @@ export class Room extends DurableObject<Env> {
     switch (id) {
       case 'sonar': {
         if (!target || !cell) return null;
-        const [cx, cy] = sonarCenter(x, y);
-        const area = sonarCells(cx, cy);
+        const [cx, cy] = sonarCenter(x, y, s.side);
+        const area = sonarCells(cx, cy, s.side);
         // La papera esca inganna anche il sonar.
         const duck = target.decoy !== null && target.shots[target.decoy] !== 'q' && area.includes(target.decoy) ? 1 : 0;
         const ships = duck + afloat(target.ships, target.shots).filter((q) => shipCells(q).some((c) => area.includes(c))).length;
@@ -565,13 +569,13 @@ export class Room extends DurableObject<Env> {
         me.ships = me.ships.map((q) => (q === old ? moved : q));
         const under = shipCells(moved);
         const marks = [...me.shots].flatMap((c, i) => (c === 'o' ? [{ i, first: under.includes(i) ? 1 : Math.random() }] : []));
-        const washed = new Set(marks.sort((a, b) => b.first - a.first).slice(0, TIDE_WASH).map((m) => m.i));
+        const washed = new Set(marks.sort((a, b) => b.first - a.first).slice(0, tideWash(s.side)).map((m) => m.i));
         me.shots = [...me.shots].map((c, i) => (washed.has(i) ? '.' : c)).join('');
         return [done()];
       }
       case 'catena': {
         if (!target || !cell || typeof vertical !== 'boolean') return null;
-        const free = chainCells(x, y, vertical).filter((c) => target.shots[c] === '.');
+        const free = chainCells(x, y, vertical, s.side).filter((c) => target.shots[c] === '.');
         if (!free.length) return null;
         const ev: GameEvent[] = [done({ target: target.id, x, y, vertical })];
         let ms = MOVE_MS.catena;
@@ -599,7 +603,7 @@ export class Room extends DurableObject<Env> {
   /** Tiene il centro più improbabile, da raccontare a fine partita. Vale solo se non c'erano indizi. */
   private luck(me: Player, target: Player, x: number, y: number, before: string, ship: Ship): void {
     const near = [[1, 0], [-1, 0], [0, 1], [0, -1]].some(([dx, dy]) => inside(x + dx, y + dy) && before[cellIndex(x + dx, y + dy)] === 'x');
-    const heard = me.echo?.target === target.id && sonarCells(me.echo.x, me.echo.y).includes(cellIndex(x, y));
+    const heard = me.echo?.target === target.id && sonarCells(me.echo.x, me.echo.y, this.s!.side).includes(cellIndex(x, y));
     if (near || heard) return;
     const small = sizeOf(ship.kind) === 1;
     const wanted = target.ships.filter((q) => !small || sizeOf(q.kind) === 1).flatMap(shipCells).filter((c) => before[c] === '.').length;
@@ -646,7 +650,7 @@ export class Room extends DurableObject<Env> {
     if (out) this.eliminate(target);
     return {
       t: 'shot', by: me.id, target: target.id, x, y, result: res.result,
-      from: o.style ? FLAGSHIP : gun.kind, style: o.style ?? gun.style, hitStreak: me.hitStreak, missStreak: me.missStreak,
+      from: o.style ? flagship(me.ships).kind : gun.kind, style: o.style ?? gun.style, hitStreak: me.hitStreak, missStreak: me.missStreak,
       ...(res.ship && { kind: res.ship.kind }),
       ...(o.auto && { auto: true }),
       ...(o.chain && { chain: true }),
@@ -713,7 +717,7 @@ export class Room extends DurableObject<Env> {
     s.winner = winner.id;
     winner.place = 1;
     // Senza un minimo di battaglia il premio di vittoria non si assegna.
-    const fought = s.fired >= 10;
+    const fought = s.fired >= (s.side === SMALL ? 4 : 10);
     if (fought) {
       winner.points += s.mode === 2 ? POINTS.win2 : POINTS.win3;
       const second = s.players.find((p) => p.place === 2);
@@ -747,7 +751,7 @@ export class Room extends DurableObject<Env> {
     s.lucky = null;
     if (!s.players.some((p) => p.id === s.host)) s.host = here[0].id;
     if (s.champion || s.players.length < s.mode) this.newSeries();
-    for (const p of s.players) Object.assign(p, { ready: p.bot, again: p.bot, ships: p.bot ? randomFleet() : p.ships }, fresh());
+    for (const p of s.players) Object.assign(p, { ready: p.bot, again: p.bot, ships: p.bot ? this.anyFleet() : p.ships }, fresh(s.side));
     this.refit();
     this.afterSeats();
   }
@@ -899,7 +903,7 @@ export class Room extends DurableObject<Env> {
       };
     });
     return {
-      code: s.code, mode: s.mode, open: s.open, again: s.again, phase: s.phase, you, host: s.host, players,
+      code: s.code, mode: s.mode, side: s.side, open: s.open, again: s.again, phase: s.phase, you, host: s.host, players,
       turn: s.turn, msLeft: s.deadline === null ? 0 : Math.max(0, s.deadline - Date.now()),
       winner: s.winner, match: s.match, ranked: s.ranked && s.players.every((p) => !p.bot),
       moves: s.moves, best: s.best, champion: s.champion, spare: s.players.find((p) => p.id === s.turn)?.spare ?? 0,
