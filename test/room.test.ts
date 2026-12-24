@@ -478,7 +478,8 @@ describe('partite intere con i bot', () => {
     }
     expect(used.size).toBe(6);
     expect(byBot.size).toBe(6);
-  });
+    // Sono 60 partite intere: su un computer lento non bastano i 5 secondi predefiniti.
+  }, 60_000);
 });
 
 describe('stanze che non servono più', () => {
