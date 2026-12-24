@@ -1,8 +1,8 @@
-import type { Kind, MoveId, Ship, StyleId } from './types';
-import { CELLS, SIZE, afloat, cellIndex, fits, inside, overlaps, shipCells, sizeOf } from './rules';
+import type { MoveId, Ship, Side, StyleId } from './types';
+import { CELLS, OUT, SIZE, SMALL, afloat, cellIndex, fits, inside, overlaps, shipCells, sizeOf } from './rules';
 
-/** La nave che porta la mossa speciale: se affonda prima, la mossa va a fondo con lei. */
-export const FLAGSHIP: Kind = 'ammiraglia';
+/** La nave che porta la mossa speciale, la più lunga della flotta: se affonda prima, la mossa va a fondo con lei. */
+export const flagship = <T extends Pick<Ship, 'kind'>>(ships: readonly T[]): T => ships.reduce((a, b) => (sizeOf(b.kind) > sizeOf(a.kind) ? b : a));
 
 export const MOVE_OF: Readonly<Record<StyleId, MoveId>> = {
   marina: 'sonar',
@@ -13,27 +13,29 @@ export const MOVE_OF: Readonly<Record<StyleId, MoveId>> = {
   buffet: 'abbuffata',
 };
 
-export const moveOf = (ships: readonly Ship[]): MoveId => MOVE_OF[ships.find((s) => s.kind === FLAGSHIP)!.style];
-export const hasFlagship = (ships: readonly Ship[], shots: string): boolean => afloat(ships, shots).some((s) => s.kind === FLAGSHIP);
+export const moveOf = (ships: readonly Ship[]): MoveId => MOVE_OF[flagship(ships).style];
+export const hasFlagship = (ships: readonly Ship[], shots: string): boolean => afloat(ships, shots).includes(flagship(ships));
 
 /** Tiri in più dopo un'abbuffata andata a segno. */
 export const FEAST = 2;
 export const CHAIN = 3;
 /** Segni di tiri a vuoto portati via dalla marea, compresi quelli sotto la nave spostata: così non dicono dov'è finita. */
 export const TIDE_WASH = 12;
+/** Nel mare piccolo ne bastano meno, ma almeno quante sono le caselle della nave più lunga. */
+export const tideWash = (side: Side): number => (side === SMALL ? 4 : TIDE_WASH);
 export const winsNeeded = (best: number): number => (best + 1) / 2;
 
 const clamp = (n: number, min: number, max: number): number => Math.max(min, Math.min(max, n));
 /** Un quadrato di tre caselle per lato, sempre tutto dentro il mare. */
-export const sonarCenter = (x: number, y: number): [number, number] => [clamp(x, 1, SIZE - 2), clamp(y, 1, SIZE - 2)];
-export function sonarCells(x: number, y: number): number[] {
-  const [cx, cy] = sonarCenter(x, y);
+export const sonarCenter = (x: number, y: number, side: Side = SIZE): [number, number] => [clamp(x, 1, side - 2), clamp(y, 1, side - 2)];
+export function sonarCells(x: number, y: number, side: Side = SIZE): number[] {
+  const [cx, cy] = sonarCenter(x, y, side);
   return Array.from({ length: 9 }, (_, i) => cellIndex(cx - 1 + (i % 3), cy - 1 + Math.floor(i / 3)));
 }
 
 /** Le tre caselle della palla incatenata, con quella scelta al centro finché c'è posto. */
-export function chainCells(x: number, y: number, vertical: boolean): number[] {
-  const at = clamp((vertical ? y : x) - 1, 0, SIZE - CHAIN);
+export function chainCells(x: number, y: number, vertical: boolean, side: Side = SIZE): number[] {
+  const at = clamp((vertical ? y : x) - 1, 0, side - CHAIN);
   return Array.from({ length: CHAIN }, (_, i) => (vertical ? cellIndex(x, at + i) : cellIndex(at + i, y)));
 }
 
@@ -60,7 +62,7 @@ export function unmask(shots: string, decoy: number | null): string | null {
   if (decoy === null || shots[decoy] !== 'x') return null;
   const x = decoy % SIZE;
   const y = Math.floor(decoy / SIZE);
-  const known = [[1, 0], [-1, 0], [0, 1], [0, -1]].every(([dx, dy]) => !inside(x + dx, y + dy) || 'o#'.includes(shots[cellIndex(x + dx, y + dy)]));
+  const known = [[1, 0], [-1, 0], [0, 1], [0, -1]].every(([dx, dy]) => !inside(x + dx, y + dy) || `o#${OUT}`.includes(shots[cellIndex(x + dx, y + dy)]));
   return known ? shots.slice(0, decoy) + 'q' + shots.slice(decoy + 1) : null;
 }
 

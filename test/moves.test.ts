@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { CELLS, FLEET, STYLES, cellIndex, randomFleet, shipCells } from '../src/shared/rules';
+import { CELLS, FLEET, STYLES, cellIndex, emptySea, randomFleet, shipCells } from '../src/shared/rules';
 import { MOVE_OF, chainCells, decoyFits, hasFlagship, moveOf, sonarCells, tideFits, unmask, untouched } from '../src/shared/moves';
 import type { Ship, StyleId } from '../src/shared/types';
 
@@ -34,6 +34,21 @@ describe('mosse speciali', () => {
         expect(c[2] - c[0]).toBe(vertical ? 20 : 2);
       }
     }
+  });
+
+  it('nel mare piccolo le mosse restano nelle venticinque caselle', () => {
+    const sea = emptySea(5);
+    for (let i = 0; i < CELLS; i++) {
+      if (sea[i] !== '.') continue;
+      const [x, y] = [i % 10, Math.floor(i / 10)];
+      for (const cells of [sonarCells(x, y, 5), chainCells(x, y, true, 5), chainCells(x, y, false, 5)]) {
+        expect(cells).toContain(i);
+        expect(cells.every((c) => sea[c] === '.')).toBe(true);
+      }
+    }
+    expect(decoyFits([], sea, 5, 0)).toBe(false);
+    // Sull'angolo del mare piccolo le caselle fuori contano come note.
+    expect(unmask(mark({ x: [44], o: [43, 34] }, sea), 44)![44]).toBe('q');
   });
 
   it('la papera esca sta solo in acqua libera', () => {

@@ -28,6 +28,7 @@ void main() {
 
 const frag = /* glsl */ `
 uniform float uTime, uGrid, uParty;
+uniform float uSide;          // caselle per lato
 uniform float uAway;          // distanza in più della telecamera: non deve diventare foschia
 uniform vec3 uDeep, uShallow, uFoam, uHorizon, uSunDir, uSunColor;
 uniform vec4 uBoard[3];      // x, z, visibile, evidenziata
@@ -71,7 +72,7 @@ void main() {
   float play = 0.0;
   for (int b = 0; b < 3; b++) {
     vec2 q = abs(vWorld.xz - uBoard[b].xy);
-    play = max(play, uBoard[b].z * smoothstep(6.4, 4.8, max(q.x, q.y)));
+    play = max(play, uBoard[b].z * smoothstep(uSide * 0.5 + 1.4, uSide * 0.5 - 0.2, max(q.x, q.y)));
   }
   float line = (1.0 - smoothstep(0.015, 0.07, v1)) * near;
   // Le venature si accendono a chiazze, come la luce del sole sul fondo.
@@ -96,12 +97,12 @@ void main() {
   // Griglie di gioco, disegnate direttamente sull'acqua.
   for (int b = 0; b < 3; b++) {
     if (uBoard[b].z < 0.01) continue;
-    vec2 g = vWorld.xz - uBoard[b].xy + 5.0;
-    vec2 out2 = max(max(-g, g - 10.0), 0.0);
+    vec2 g = vWorld.xz - uBoard[b].xy + uSide * 0.5;
+    vec2 out2 = max(max(-g, g - uSide), 0.0);
     if (max(out2.x, out2.y) > 0.05) continue;
     float on = uGrid * uBoard[b].z;
     float hi = uBoard[b].w;
-    vec2 cell = clamp(floor(g), 0.0, 9.0), f = g - cell - 0.5;
+    vec2 cell = clamp(floor(g), 0.0, uSide - 1.0), f = g - cell - 0.5;
     float checker = mod(cell.x + cell.y, 2.0);
     col = mix(col, mix(uShallow, uFoam, 0.18), on * (0.34 + 0.2 * checker) * (0.5 + 0.5 * hi));
     vec2 fw = fwidth(vWorld.xz) * 1.25;
@@ -109,7 +110,7 @@ void main() {
     vec2 l = 1.0 - smoothstep(vec2(0.02), vec2(0.02) + fw, e);
     col = mix(col, vec3(1.0), max(l.x, l.y) * on * (0.32 + 0.34 * hi));
 
-    vec4 st = texture2D(uCells, vec2((cell.y * 10.0 + cell.x + 0.5) / ${CELLS}.0, (float(b) + 0.5) / 3.0));
+    vec4 st = texture2D(uCells, vec2((cell.y * ${SIZE}.0 + cell.x + 0.5) / ${CELLS}.0, (float(b) + 0.5) / 3.0));
     float kind = floor(st.r * 4.0 + 0.5);
     float d = length(f);
     if (kind == 1.0) {
@@ -187,7 +188,7 @@ export class Ocean {
     this.tex.needsUpdate = true;
     const vec = () => new THREE.Vector4(0, 0, 0, 0);
     this.u = {
-      uTime: { value: 0 }, uSwell: { value: 1 }, uLevel: { value: 0 }, uGrid: { value: 0 }, uParty: { value: 0 }, uAway: { value: 0 },
+      uTime: { value: 0 }, uSwell: { value: 1 }, uLevel: { value: 0 }, uGrid: { value: 0 }, uParty: { value: 0 }, uAway: { value: 0 }, uSide: { value: SIZE },
       uDeep: { value: new THREE.Color() }, uShallow: { value: new THREE.Color() }, uFoam: { value: new THREE.Color() },
       uHorizon: { value: new THREE.Color() }, uSunColor: { value: new THREE.Color() }, uSunDir: { value: new THREE.Vector3(0, 1, 0) },
       uBoard: { value: [vec(), vec(), vec()] },

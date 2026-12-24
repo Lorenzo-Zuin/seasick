@@ -2,18 +2,19 @@
 
 Battaglia navale in 3D da giocare online, in due o in tre, con sei flotte che si possono mescolare.
 Si gioca su https://seasick.lorenzozuin.com.
-Ogni flotta ha nove navi: una da 5 caselle, una da 4, tre da 3, due da 2 e due da 1. In partita c'è una chat con le reazioni, che sparisce con la stanza.
+Nel mare grande, 10 × 10, ogni flotta ha nove navi: una da 5 caselle, una da 4, tre da 3, due da 2 e due da 1.
+Nel mare piccolo, 5 × 5, le navi sono quattro: una da 3 caselle, due da 2 e una da 1. Si sceglie al porto, per due o per tre. In partita c'è una chat con le reazioni, che sparisce con la stanza.
 
 ## Mosse speciali e serie
 
-Lo stile della nave da 5 decide la mossa speciale, una sola per partita. Se la nave affonda prima, la mossa va a fondo con lei.
+Lo stile della nave più lunga decide la mossa speciale, una sola per partita. Se la nave affonda prima, la mossa va a fondo con lei.
 
 | Stile | Mossa | Cosa fa |
 | --- | --- | --- |
 | Marina | Sonar | Dice quante navi ci sono in un quadrato di nove caselle, poi si spara |
 | Pirati | Palla incatenata | Colpisce tre caselle in fila con un tiro solo |
 | Paperelle | Papera esca | Sembra una nave colpita. Chi la scopre salta un turno |
-| Serenissima | Acqua alta | Sposta una nave senza colpi e cancella fino a dodici tiri a vuoto, poi si spara |
+| Serenissima | Acqua alta | Sposta una nave senza colpi e cancella fino a dodici tiri a vuoto (quattro nel mare piccolo), poi si spara |
 | Galattica | Raggio traente | Un avversario salta il prossimo turno, poi si spara |
 | Buffet | Abbuffata | Se il tiro va a segno, ce ne sono altri due anche a vuoto |
 

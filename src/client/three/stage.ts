@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
-import type { Echo, GameEvent, Kind, PlayerView, RoomView, Ship, StyleId } from '../../shared/types';
-import { cellName, fits, overlaps, randomFleet, shipCells, sizeOf } from '../../shared/rules';
+import type { Echo, GameEvent, Kind, PlayerView, RoomView, Ship, Side, StyleId } from '../../shared/types';
+import { SIZE, cellName, fits, overlaps, randomFleet, shipCells, sizeOf } from '../../shared/rules';
 import { chainCells, sonarCells, tideFits, untouched } from '../../shared/moves';
 import { Ambient } from './ambient';
 import { Board } from './board';
@@ -14,8 +14,8 @@ import { Sky, hourNow, type Hour } from './sky';
 /** In partita l'inquadratura è una sola ('battle') e non cambia da un turno all'altro. */
 export type ViewName = 'home' | 'place' | 'battle' | 'focus' | 'end';
 
-/** Distanza tra i centri di due mari affiancati. */
-const GAP = 12.8;
+/** Spazio tra due mari affiancati. */
+const GAP = 2.8;
 type Shot = Extract<GameEvent, { t: 'shot' }>;
 type Move = Extract<GameEvent, { t: 'move' }>;
 
@@ -91,6 +91,7 @@ export class Stage {
   /** L'avversario mostrato sullo schermo alto. */
   private slot = 1;
   private mode = 2;
+  private side: Side = SIZE;
   private readonly pointer = new THREE.Vector2(0, 0);
   private readonly look = new THREE.Vector3(0, 2, 10);
   private lookLock: THREE.Vector3 | null = null;
@@ -192,13 +193,14 @@ export class Stage {
     const same = this.boards.length === order.length && this.boards.every((b, i) => b.playerId === order[i].id);
     if (!same) {
       // Il proprio mare resta dov'è: chi entra o esce cambia solo quelli degli altri.
-      const kept = this.mine?.playerId === room.you && this.mode === room.mode ? 1 : 0;
+      const kept = this.mine?.playerId === room.you && this.mode === room.mode && this.side === room.side ? 1 : 0;
       this.clearBoards(kept);
       this.mode = room.mode;
+      this.side = this.ocean.u.uSide.value = room.side;
       const spots = this.spots();
       this.boards = order.map((p, i) => {
         if (i < kept) return this.boards[i];
-        const b = new Board(i, spots[i][0], spots[i][1], i === 0, p.flag, this.ocean, this.fx);
+        const b = new Board(i, spots[i][0], spots[i][1], i === 0, p.flag, room.side, this.ocean, this.fx);
         b.playerId = p.id;
         this.scene.add(b.group);
         if (i === 0) void this.fx.run(900, (k) => b.group.scale.setScalar(ease.back(k)));
@@ -241,7 +243,7 @@ export class Stage {
       this.badge.removeFromParent();
       this.badge = null;
     }
-    this.ocean.echo(b?.index ?? -1, e && b ? sonarCells(e.x, e.y) : null, !!e?.ships);
+    this.ocean.echo(b?.index ?? -1, e && b ? sonarCells(e.x, e.y, this.side) : null, !!e?.ships);
     if (!e || !b) return;
     const map = canvasTexture(128, 128, (c) => {
       c.beginPath();
@@ -261,7 +263,7 @@ export class Stage {
     this.badge.scale.setScalar(0.72);
     this.badge.renderOrder = 15;
     // Sull'angolo del quadrato, così non copre il centro di nessuna casella.
-    this.badge.position.set(e.x - 1 - 5, 0.35, e.y - 1 - 5);
+    this.badge.position.set(e.x - 1 - b.half, 0.35, e.y - 1 - b.half);
     b.group.add(this.badge);
   }
 
@@ -285,7 +287,7 @@ export class Stage {
   }
 
   shuffle(style: (k: Kind) => StyleId): Ship[] {
-    const ships = randomFleet(style);
+    const ships = randomFleet(style, undefined, this.side);
     const b = this.mine;
     if (!b) return ships;
     this.setFleet(ships);
@@ -323,8 +325,9 @@ export class Stage {
   /** Dove sta ogni mare. Sullo schermo alto, in tre, i due avversari si alternano nello stesso posto. */
   private spots(): [number, number][] {
     const n = this.mode;
-    if (this.row) return Array.from({ length: n }, (_, i) => [(i - (n - 1) / 2) * GAP, 0]);
-    return Array.from({ length: n }, (_, i) => (i === 0 ? [0, 6.9] : [(i - this.slot) * 16, -6.9]));
+    const half = this.side / 2;
+    if (this.row) return Array.from({ length: n }, (_, i) => [(i - (n - 1) / 2) * (this.side + GAP), 0]);
+    return Array.from({ length: n }, (_, i) => (i === 0 ? [0, half + 1.9] : [(i - this.slot) * (this.side + 6), -half - 1.9]));
   }
 
   /** I mari da tenere interi nell'inquadratura. */
@@ -371,7 +374,7 @@ export class Stage {
       for (const q of this.boards) q.wantHighlight = name === 'end' ? 0.5 : q === b ? 1 : 0;
       key += list.map((q) => q.index).join('');
       // A sinistra e in fondo c'è spazio per numeri e lettere.
-      pts = list.flatMap((q) => box(q.goal - 6.35, q.goal + 5.6, q.z - 6.3, q.z + 5.6, name === 'end' ? 1.6 : 0.3));
+      pts = list.flatMap((q) => box(q.goal - q.half - 1.35, q.goal + q.half + 0.6, q.z - q.half - 1.3, q.z + q.half + 0.6, name === 'end' ? 1.6 : 0.3));
       const xs = pts.map((p) => p.x);
       const zs = pts.map((p) => p.z);
       g.t.set((Math.min(...xs) + Math.max(...xs)) / 2, 0, (Math.min(...zs) + Math.max(...zs)) / 2);
@@ -435,7 +438,7 @@ export class Stage {
   plate(i: number): [number, number] | null {
     const b = this.boards[i];
     if (!b?.shown) return null;
-    const v = this.spot.set(b.x, this.ocean.level, b.z + 5.75).project(this.camera);
+    const v = this.spot.set(b.x, this.ocean.level, b.z + b.half + 0.75).project(this.camera);
     const { clientWidth: w, clientHeight: h } = this.canvas;
     return v.z < 1 ? [((v.x + 1) / 2) * w, ((1 - v.y) / 2) * h] : null;
   }
@@ -605,11 +608,11 @@ export class Stage {
     const p = this.onWater();
     if (!p) return;
     const len = sizeOf(d.ship.kind);
-    const cx = Math.floor(p.x - b.x + 5) - (d.ship.vertical ? 0 : d.grab);
-    const cy = Math.floor(p.z - b.z + 5) - (d.ship.vertical ? d.grab : 0);
-    d.ship.x = THREE.MathUtils.clamp(cx, 0, d.ship.vertical ? 9 : 10 - len);
-    d.ship.y = THREE.MathUtils.clamp(cy, 0, d.ship.vertical ? 10 - len : 9);
-    d.model.putOn(d.ship.x - 5, d.ship.y - 5, d.ship.vertical);
+    const cx = Math.floor(p.x - b.x + b.half) - (d.ship.vertical ? 0 : d.grab);
+    const cy = Math.floor(p.z - b.z + b.half) - (d.ship.vertical ? d.grab : 0);
+    d.ship.x = THREE.MathUtils.clamp(cx, 0, d.ship.vertical ? b.side - 1 : b.side - len);
+    d.ship.y = THREE.MathUtils.clamp(cy, 0, d.ship.vertical ? b.side - len : b.side - 1);
+    b.seat(d.model, d.ship);
     d.model.pose.lift = 0.75;
     d.model.tint('#ff2a12', this.bad(d.ship) ? 0.75 : 0);
   }
@@ -658,7 +661,7 @@ export class Stage {
     if (!moved) return this.rotate(ship.kind);
     if (this.bad(ship)) {
       Object.assign(ship, before);
-      model.putOn(ship.x - 5, ship.y - 5, ship.vertical);
+      b.seat(model, ship);
       this.on.denied();
     } else {
       this.fx.splash(b.cell(...this.middle(ship)), 0.55);
@@ -673,7 +676,7 @@ export class Stage {
     const { ship, model, before } = this.drag!;
     this.drag = null;
     Object.assign(ship, before);
-    model.putOn(ship.x - 5, ship.y - 5, ship.vertical);
+    this.mine!.seat(model, ship);
     model.tint('#000000', 0);
     model.pose.lift = 0;
   }
@@ -704,14 +707,14 @@ export class Stage {
     const options: Ship[] = [];
     for (let dx = -4; dx <= 4; dx++) for (let dy = -4; dy <= 4; dy++) options.push({ ...base, x: base.x + dx, y: base.y + dy });
     const best = options
-      .filter((s) => fits(s) && !this.bad(s))
+      .filter((s) => fits(s, b.side) && !this.bad(s))
       .sort((p, q) => Math.hypot(p.x - base.x, p.y - base.y) - Math.hypot(q.x - base.x, q.y - base.y))[0];
     if (!best) {
       this.on.denied();
       return;
     }
     Object.assign(ship, best);
-    model.putOn(ship.x - 5, ship.y - 5, ship.vertical);
+    b.seat(model, ship);
     const turn = ship.vertical ? Math.PI / 2 : -Math.PI / 2;
     void this.fx.run(330, (k) => {
       model.pose.yaw = turn * (1 - ease.out(k));
@@ -753,7 +756,7 @@ export class Stage {
     const by = this.boardOf(ev.by);
     const to = this.boardOf(ev.target ?? ev.by);
     if (!by || !to) return;
-    const mid = to.cell(4.5, 4.5);
+    const mid = to.around();
     if (ev.id === 'sonar') {
       await this.face(to);
       const at = to.cell(ev.x!, ev.y!);
@@ -802,7 +805,7 @@ export class Stage {
       });
       this.ocean.level = 0;
     } else if (ev.id === 'abbuffata') {
-      const at = by.mine ? by.cell(4.5, 4.5) : by.salute();
+      const at = by.mine ? by.around() : by.salute();
       this.on.sound('gnam');
       this.fx.feast(at);
       this.fx.word(text, at, '#ffb347', by.mine ? 1.2 : 0.8);
@@ -817,8 +820,8 @@ export class Stage {
     const from = this.boardOf(ev.by);
     if (!to || !from) return;
     await this.face(to);
-    const cells = chainCells(ev.x!, ev.y!, !!ev.vertical).map((c) => to.cell(c % 10, Math.floor(c / 10)));
-    const start = this.muzzle(from, 'ammiraglia');
+    const cells = chainCells(ev.x!, ev.y!, !!ev.vertical, this.side).map((c) => to.cell(c % 10, Math.floor(c / 10)));
+    const start = this.muzzle(from, shots[0].from);
     this.on.sound('catena');
     this.lookLock = cells[1];
     await this.fx.flyChain(start, cells, 1150);
@@ -862,7 +865,7 @@ export class Stage {
     if (!b) return;
     await this.face(b);
     this.on.sound('salta');
-    this.fx.word(text, b.cell(4.5, 4.5), '#ffc82e', 1.25);
+    this.fx.word(text, b.around(), '#ffc82e', 1.25);
     b.hold(null);
     await this.fx.wait(1300);
   }

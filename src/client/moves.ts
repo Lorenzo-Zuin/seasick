@@ -1,4 +1,4 @@
-import type { GameEvent, Held, MoveId } from '../shared/types';
+import type { GameEvent, Held, MoveId, Side } from '../shared/types';
 
 type Move = Extract<GameEvent, { t: 'move' }>;
 
@@ -41,6 +41,9 @@ export const MOVES: Record<MoveId, Info> = {
     icon: icon('<path d="M7 3v18M4 3v4.5a3 3 0 0 0 6 0V3M17 21v-7.5M17 13.5c-2.5 0-3-2.5-3-5S15.5 3 17 3z"/>'),
   },
 };
+
+/** Nel mare piccolo la marea porta via meno segni. */
+export const whatOf = (id: MoveId, side: Side): string => (side === 5 ? MOVES[id].what.replace('dodici', 'quattro') : MOVES[id].what);
 
 const fill = (text: string, vars: Record<string, string>) => text.replace(/\{(\w)\}/g, (_, k: string) => vars[k] ?? '');
 export const goText = (id: MoveId, vars: Record<string, string>): string => fill(MOVES[id].go, vars);

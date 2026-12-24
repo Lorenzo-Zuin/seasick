@@ -1,7 +1,16 @@
-import type { Kind, Ship, StyleId } from './types';
+import type { Kind, Ship, Side, StyleId } from './types';
 
 export const SIZE = 10;
 export const CELLS = SIZE * SIZE;
+/**
+ * La mappa ha sempre dieci caselle per riga. Il mare piccolo ne occupa l'angolo in alto a sinistra
+ * e le altre valgono OUT: chi cerca caselle libere ('.') non le trova mai.
+ */
+export const SMALL = 5;
+export const OUT = ' ';
+export const emptySea = (side: Side): string =>
+  Array.from({ length: CELLS }, (_, i) => (i % SIZE < side && i < side * SIZE ? '.' : OUT)).join('');
+export const sideOf = (shots: string): Side => (shots.includes(OUT) ? SMALL : SIZE);
 export const TURN_MS = 30_000;
 export const PLACE_MS = 90_000;
 export const NICK_MAX = 16;
@@ -17,6 +26,9 @@ export const FLEET: readonly { kind: Kind; size: number }[] = [
   { kind: 'scialuppa', size: 1 },
   { kind: 'canotto', size: 1 },
 ];
+/** Nel mare piccolo ci sono quattro navi: otto caselle su venticinque. */
+const SMALL_FLEET = FLEET.filter(({ kind }) => ['incrociatore', 'motovedetta', 'rimorchiatore', 'scialuppa'].includes(kind));
+export const fleetOf = (side: Side): typeof FLEET => (side === SMALL ? SMALL_FLEET : FLEET);
 export const KINDS = FLEET.map((f) => f.kind);
 export const STYLES: readonly StyleId[] = ['marina', 'pirati', 'paperelle', 'serenissima', 'galattica', 'buffet'];
 export const EMOTES = ['ciao', 'risata', 'pianto', 'rabbia', 'paura', 'cuore', 'pomodoro', 'nanna'] as const;
@@ -37,9 +49,9 @@ export function shipCells(s: Pick<Ship, 'kind' | 'x' | 'y' | 'vertical'>): numbe
   );
 }
 
-export function fits(s: Pick<Ship, 'kind' | 'x' | 'y' | 'vertical'>): boolean {
+export function fits(s: Pick<Ship, 'kind' | 'x' | 'y' | 'vertical'>, side: Side = SIZE): boolean {
   const len = sizeOf(s.kind) - 1;
-  return inside(s.x, s.y) && inside(s.x + (s.vertical ? 0 : len), s.y + (s.vertical ? len : 0));
+  return inside(s.x, s.y) && s.x + (s.vertical ? 0 : len) < side && s.y + (s.vertical ? len : 0) < side;
 }
 
 export function overlaps(a: Ship, others: readonly Ship[]): boolean {
@@ -48,15 +60,16 @@ export function overlaps(a: Ship, others: readonly Ship[]): boolean {
 }
 
 /** Verifica una flotta ricevuta dalla rete e la restituisce ripulita, oppure null. */
-export function parseFleet(raw: unknown): Ship[] | null {
-  if (!Array.isArray(raw) || raw.length !== FLEET.length) return null;
+export function parseFleet(raw: unknown, side: Side = SIZE): Ship[] | null {
+  const kinds = fleetOf(side);
+  if (!Array.isArray(raw) || raw.length !== kinds.length) return null;
   const fleet: Ship[] = [];
-  for (const { kind } of FLEET) {
+  for (const { kind } of kinds) {
     const r = raw.find((s) => s && typeof s === 'object' && s.kind === kind);
     if (!r || !Number.isInteger(r.x) || !Number.isInteger(r.y) || typeof r.vertical !== 'boolean') return null;
     if (!STYLES.includes(r.style)) return null;
     const ship: Ship = { kind, x: r.x, y: r.y, vertical: r.vertical, style: r.style };
-    if (!fits(ship) || overlaps(ship, fleet)) return null;
+    if (!fits(ship, side) || overlaps(ship, fleet)) return null;
     fleet.push(ship);
   }
   return fleet;
@@ -64,14 +77,15 @@ export function parseFleet(raw: unknown): Ship[] | null {
 
 const pick = <T>(list: readonly T[], rnd: () => number): T => list[Math.floor(rnd() * list.length)];
 
-export function randomFleet(style?: (kind: Kind) => StyleId, rnd: () => number = Math.random): Ship[] {
+export function randomFleet(style?: (kind: Kind) => StyleId, rnd: () => number = Math.random, side: Side = SIZE): Ship[] {
+  const kinds = fleetOf(side);
   for (;;) {
     const fleet: Ship[] = [];
-    for (const { kind, size } of FLEET) {
+    for (const { kind, size } of kinds) {
       for (let attempt = 0; attempt < 200; attempt++) {
         const vertical = rnd() < 0.5;
-        const long = Math.floor(rnd() * (SIZE - size + 1));
-        const across = Math.floor(rnd() * SIZE);
+        const long = Math.floor(rnd() * (side - size + 1));
+        const across = Math.floor(rnd() * side);
         const ship: Ship = {
           kind,
           vertical,
@@ -85,7 +99,7 @@ export function randomFleet(style?: (kind: Kind) => StyleId, rnd: () => number =
         }
       }
     }
-    if (fleet.length === FLEET.length) return fleet;
+    if (fleet.length === kinds.length) return fleet;
   }
 }
 

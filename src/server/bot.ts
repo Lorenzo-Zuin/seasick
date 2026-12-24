@@ -1,6 +1,6 @@
 import type { Echo, Held, MoveId, Ship } from '../shared/types';
-import { CELLS, SIZE, afloat, botAim, shipCells } from '../shared/rules';
-import { FLAGSHIP, chainCells, decoyFits, freeCells, sonarCells, tideFits, untouched } from '../shared/moves';
+import { CELLS, OUT, SIZE, SMALL, afloat, botAim, shipCells, sideOf } from '../shared/rules';
+import { chainCells, decoyFits, flagship, freeCells, sonarCells, tideFits, untouched } from '../shared/moves';
 
 /** Quello che un bot può guardare: il proprio mare e la mappa pubblica degli altri. */
 export interface Seen {
@@ -38,9 +38,11 @@ export function aimAt(foe: Seen, echo: Echo | null): number {
 
 /** Decide se è il momento della mossa speciale. Null: per ora si spara e basta. */
 export function botMove(id: MoveId, me: Me, foes: readonly Seen[]): Choice | null {
-  const flagship = me.ships.find((s) => s.kind === FLAGSHIP)!;
+  const side = sideOf(me.shots);
+  /** Tiri da fare prima di una mossa: nel mare piccolo la partita dura molto meno. */
+  const after = (n: number) => me.fired >= (side === SMALL ? Math.ceil(n / 3) : n);
   // Con la nave ammiraglia già colpita conviene sbrigarsi.
-  const hurry = !untouched(flagship, me.shots);
+  const hurry = !untouched(flagship(me.ships), me.shots);
   const chance = (p: number) => hurry || Math.random() < p;
   const wounded = foes.filter((f) => f.shots.includes('x'));
   const foe = any(foes);
@@ -54,29 +56,29 @@ export function botMove(id: MoveId, me: Me, foes: readonly Seen[]): Choice | nul
     }
     case 'raggio': {
       const loose = foes.filter((f) => !f.held);
-      return me.fired >= 5 && loose.length && chance(0.35) ? { target: any(loose).id } : null;
+      return after(5) && loose.length && chance(0.35) ? { target: any(loose).id } : null;
     }
     case 'sonar': {
-      if (wounded.length || me.fired < 6 || !chance(0.5)) return null;
+      if (wounded.length || !after(6) || !chance(0.5)) return null;
       let best = { x: 1, y: 1, n: -1 };
-      for (let y = 1; y < SIZE - 1; y++) {
-        for (let x = 1; x < SIZE - 1; x++) {
-          const n = sonarCells(x, y).filter((c) => foe.shots[c] === '.').length + Math.random();
+      for (let y = 1; y < side - 1; y++) {
+        for (let x = 1; x < side - 1; x++) {
+          const n = sonarCells(x, y, side).filter((c) => foe.shots[c] === '.').length + Math.random();
           if (n > best.n) best = { x, y, n };
         }
       }
       return { target: foe.id, x: best.x, y: best.y };
     }
     case 'catena': {
-      if (wounded.length || me.fired < 4 || !chance(0.5)) return null;
+      if (wounded.length || !after(4) || !chance(0.5)) return null;
       const lines = Array.from({ length: CELLS * 2 }, (_, i) => ({ ...at(i % CELLS), vertical: i >= CELLS }))
-        .map((l) => ({ ...l, n: chainCells(l.x, l.y, l.vertical).filter((c) => foe.shots[c] === '.').length }));
+        .map((l) => ({ ...l, n: chainCells(l.x, l.y, l.vertical, side).filter((c) => foe.shots[c] === '.').length }));
       const most = Math.max(...lines.map((l) => l.n));
       const { x, y, vertical } = any(lines.filter((l) => l.n === most));
       return { target: foe.id, x, y, vertical };
     }
     case 'marea': {
-      if ([...me.shots].filter((c) => c !== '.').length < 26 || !chance(0.5)) return null;
+      if ([...me.shots].filter((c) => c !== '.' && c !== OUT).length < (side === SMALL ? 7 : 26) || !chance(0.5)) return null;
       const spots = me.ships.filter((s) => untouched(s, me.shots)).flatMap((s) =>
         Array.from({ length: CELLS * 2 }, (_, i) => ({ ...s, ...at(i % CELLS), vertical: i >= CELLS })).filter((m) => tideFits(m, me.ships, me.shots)));
       // Dove l'avversario ha già sparato a vuoto non guarda più.

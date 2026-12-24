@@ -81,6 +81,7 @@ input:focus { outline: 0; border-color: var(--blue); }
 #choices, #invited { display: grid; gap: 12px; margin-top: 8px; }
 #invite { font-size: 1.15rem; font-weight: 650; margin-bottom: 6px; }
 .modes { border: 0; padding: 0; display: grid; grid-template-columns: 2fr 3fr; gap: 8px; }
+.modes.even { grid-template-columns: 1fr 1fr; }
 .modes legend { font-weight: 700; padding: 0 0 6px; }
 .modes label { position: relative; cursor: pointer; }
 .modes input { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
@@ -393,6 +394,15 @@ dialog::backdrop { background: rgb(10 51 80 / 0.5); }
   #seats li > :only-child, #seats li > .state, #seats li > button, #seats li > .who:first-child { grid-column: 1 / -1; justify-self: start; }
   #seats .state { margin: 0; font-size: 0.8125rem; }
   #seats .flag { width: 24px; height: 16px; }
+}
+/* Schermi bassi: il porto deve starci tutto, fino al campo del codice. */
+@media (max-height: 740px) {
+  #home { gap: 14px; }
+  #title { font-size: clamp(2.1rem, 11.2vw, 3.8rem); }
+  #play > label, #choices > label, #play legend { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  #choices, #invited { gap: 8px; margin-top: 0; }
+  .modes span { min-height: 42px; padding: 2px 6px; }
+  #choices .row.even .plain { padding-left: 6px; padding-right: 6px; }
 }
 /* La cartolina è alta: con lo schermo largo e basso i pulsanti le stanno accanto. */
 @media (max-height: 700px) and (orientation: landscape) {

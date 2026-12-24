@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { CELLS, FLEET, isSunk, randomFleet, shipCells } from '../src/shared/rules';
-import { MOVE_OF, TIDE_WASH, freeCells, moveOf, tideFits, untouched } from '../src/shared/moves';
+import { CELLS, FLEET, fleetOf, isSunk, randomFleet, shipCells } from '../src/shared/rules';
+import { MOVE_OF, TIDE_WASH, freeCells, flagship, moveOf, tideFits, untouched } from '../src/shared/moves';
 import type { ScoreEntry } from '../src/server/scores';
-import type { ClientMsg, GameEvent, MoveId, RoomView, ServerMsg, Ship, StyleId } from '../src/shared/types';
+import type { ClientMsg, GameEvent, MoveId, RoomView, ServerMsg, Ship, Side, StyleId } from '../src/shared/types';
 
 vi.mock('cloudflare:workers', () => ({ DurableObject: class { constructor(readonly ctx: unknown, readonly env: unknown) {} } }));
 vi.stubGlobal('WebSocketRequestResponsePair', class {});
@@ -74,9 +74,9 @@ class Table {
   }
   /** Vero finché la stanza ha qualcosa di salvato. */
   get saved() { return this.store.size > 0; }
-  async open(mode: 2 | 3) {
+  async open(mode: 2 | 3, side: Side = 10) {
     await this.ready;
-    await this.room.init('PROVA-100', mode, false, true);
+    await this.room.init('PROVA-100', mode, side, false, true);
   }
   async sit(n: number) {
     const seat = new Seat(this, n);
@@ -103,7 +103,7 @@ class Table {
     for (const p of room.players) {
       if (p.id === room.you || room.phase === 'over') continue;
       expect(p.ships.every((s) => isSunk(s, p.shots))).toBe(true);
-      expect(p.ships.length).toBe(FLEET.length - p.afloat.length);
+      expect(p.ships.length).toBe(fleetOf(room.side).length - p.afloat.length);
       expect(p.decoy).toBeNull();
       if (p.move === 'esca') expect(p.shots).toContain('q');
     }
@@ -273,6 +273,62 @@ async function beat(winner: Seat, loser: Seat) {
   }
 }
 
+describe('mare piccolo', () => {
+  const fleet = (style: StyleId): Ship[] => fleetOf(5).map(({ kind }, y) => ({ kind, x: 0, y, vertical: false, style }));
+  /** Quattro navi in fila da A: 3, 2, 2, 1. */
+  const small = async (style: StyleId): Promise<[Seat, Seat, Table]> => {
+    const t = new Table();
+    await t.open(2, 5);
+    const [a, b] = [await t.sit(1), await t.sit(2)];
+    for (const s of [a, b]) await s.say({ t: 'fleet', ships: fleet(style), ready: true });
+    expect(a.room).toMatchObject({ phase: 'playing', side: 5 });
+    return a.turn ? [a, b, t] : [b, a, t];
+  };
+
+  it('rifiuta la flotta grande, i tiri e le mosse fuori dalle venticinque caselle', async () => {
+    const [a] = await small('marina');
+    expect(freeCells(a.me.shots)).toHaveLength(25);
+    for (const at of [5, 50, 99]) await fire(a, at);
+    expect(a.errors).toEqual(['bad-shot', 'bad-shot', 'bad-shot']);
+    await a.say({ t: 'move', target: a.foes[0].id, x: 5, y: 0 });
+    expect(a.errors.at(-1)).toBe('bad-move');
+    const t = new Table();
+    await t.open(2, 5);
+    const c = await t.sit(1);
+    await c.say({ t: 'fleet', ships: rows('marina'), ready: true });
+    expect(c.errors).toEqual(['bad-fleet']);
+  });
+
+  it('la mossa la porta la nave da tre, e il sonar resta dentro il mare', async () => {
+    const [a, b] = await small('marina');
+    await a.say({ t: 'move', target: a.foes[0].id, x: 4, y: 4 });
+    expect(a.room.echo).toMatchObject({ x: 3, y: 3, ships: 0 });
+    await fire(a, 44);
+    for (const c of [0, 1, 2]) await fire(b, c);
+    expect(b.ev.at(-1)).toMatchObject({ result: 'sunk', kind: 'incrociatore' });
+  });
+
+  it('la marea cancella quattro segni e copre la nave spostata', async () => {
+    const [a, b] = await small('serenissima');
+    for (const c of [4, 14, 24, 34, 44, 43]) {
+      await fire(a, c);
+      await fire(b, c);
+    }
+    await a.say({ t: 'move', kind: 'incrociatore', x: 4, y: 0, vertical: true });
+    expect(a.errors).toEqual([]);
+    expect([4, 14, 24].every((c) => a.me.shots[c] === '.')).toBe(true);
+    expect(a.me.shots.split('o')).toHaveLength(3);
+  });
+
+  it('una partita perfetta di otto colpi finisce in classifica', async () => {
+    const [a, , t] = await small('marina');
+    t.pace = 6000;
+    for (const c of [0, 1, 2, 10, 11, 20, 21, 30]) await fire(a, c);
+    expect(a.room).toMatchObject({ phase: 'over', winner: a.room.you });
+    expect(t.scores).toHaveLength(1);
+  });
+});
+
 describe('serie di partite', () => {
   it('al meglio di tre: il punteggio resta, comincia chi ha perso, poi si riparte da zero', async () => {
     const [a, b, t] = await duel('sonar', (host) => host.say({ t: 'rules', moves: true, best: 3 }));
@@ -370,7 +426,7 @@ describe('partite intere con i bot', () => {
   /** Una mossa a caso ma valida per chi gioca qui. */
   const wild = (s: Seat): ClientMsg | null => {
     const id = s.me.move;
-    if (!id || s.me.moved || !s.me.afloat.includes('ammiraglia') || Math.random() < 0.8) return null;
+    if (!id || s.me.moved || !s.me.afloat.includes(flagship(s.me.ships).kind) || Math.random() < 0.8) return null;
     const foe = pick(s.foes);
     const at = pick(freeCells(foe.shots));
     const free = freeCells(s.me.shots).filter((c) => !s.me.ships.some((q) => shipCells(q).includes(c)));
@@ -386,15 +442,15 @@ describe('partite intere con i bot', () => {
     return null;
   };
 
-  it.each([2, 3] as const)('in %i arrivano sempre alla fine e ogni mossa viene usata', async (mode) => {
+  it.each([[2, 10], [3, 10], [2, 5], [3, 5]] as const)('in %i nel mare da %i arrivano sempre alla fine e ogni mossa viene usata', async (mode, side) => {
     const used = new Set<string>();
     const byBot = new Set<string>();
     for (let n = 0; n < 60; n++) {
       const t = new Table();
-      await t.open(mode);
+      await t.open(mode, side);
       const me = await t.sit(1);
       for (let i = 1; i < mode; i++) await me.say({ t: 'addBot' });
-      await me.say({ t: 'fleet', ships: randomFleet(), ready: true });
+      await me.say({ t: 'fleet', ships: randomFleet(undefined, undefined, side), ready: true });
       let steps = 0;
       let slips = 0;
       while (me.room.phase === 'playing') {

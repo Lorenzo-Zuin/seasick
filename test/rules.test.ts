@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  CELLS, FLEET, STYLES, afloat, botAim, cellIndex, cleanChat, cleanNick, parseFleet, randomFleet, resolveShot, shipCells,
+  CELLS, FLEET, STYLES, afloat, botAim, cellIndex, cleanChat, cleanNick, emptySea, fleetOf, parseFleet, randomFleet, resolveShot, shipCells,
 } from '../src/shared/rules';
 
 const empty = '.'.repeat(CELLS);
@@ -13,6 +13,19 @@ describe('flotta', () => {
       expect(parseFleet(fleet)).toEqual(fleet);
       expect(new Set(fleet.flatMap(shipCells)).size).toBe(24);
     }
+  });
+
+  it('nel mare piccolo ci sono quattro navi, tutte nelle prime cinque righe e colonne', () => {
+    for (let i = 0; i < 500; i++) {
+      const fleet = randomFleet(undefined, undefined, 5);
+      expect(parseFleet(fleet, 5)).toEqual(fleet);
+      expect(parseFleet(fleet)).toBeNull();
+      const cells = new Set(fleet.flatMap(shipCells));
+      expect(cells.size).toBe(8);
+      expect([...cells].every((c) => emptySea(5)[c] === '.')).toBe(true);
+    }
+    const out = fleetOf(5).map(({ kind }, y) => ({ kind, x: kind === 'incrociatore' ? 3 : 0, y, vertical: false, style: STYLES[0] }));
+    expect(parseFleet(out, 5)).toBeNull();
   });
 
   it('accetta stili misti nella stessa flotta', () => {
@@ -63,17 +76,17 @@ describe('tiri', () => {
 });
 
 describe('bot', () => {
-  it('finisce sempre la partita senza ripetere caselle', () => {
+  it.each([10, 5] as const)('finisce sempre la partita senza ripetere caselle, mare da %i', (side) => {
     for (let i = 0; i < 100; i++) {
-      const ships = randomFleet();
-      let shots = empty;
+      const ships = randomFleet(undefined, undefined, side);
+      let shots = emptySea(side);
       let n = 0;
       while (afloat(ships, shots).length) {
         const at = botAim(shots, afloat(ships, shots).map((s) => s.kind));
         const r = resolveShot(ships, shots, at % 10, Math.floor(at / 10));
         expect(r).not.toBeNull();
         shots = r!.shots;
-        expect(++n).toBeLessThanOrEqual(CELLS);
+        expect(++n).toBeLessThanOrEqual(side * side);
       }
     }
   });

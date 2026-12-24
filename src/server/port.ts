@@ -1,5 +1,5 @@
 import { DurableObject } from 'cloudflare:workers';
-import type { Mode } from '../shared/types';
+import type { Mode, Side } from '../shared/types';
 import type { Env } from './index';
 
 const WORDS = (
@@ -26,47 +26,51 @@ export class Port extends DurableObject<Env> {
     ctx.storage.sql.exec(
       'CREATE TABLE IF NOT EXISTS waiting (code TEXT PRIMARY KEY, mode INTEGER, free INTEGER, seen INTEGER)',
     );
+    // Le stanze in attesa salvate prima del mare piccolo hanno tutte dieci caselle per lato.
+    if (!ctx.storage.sql.exec<{ name: string }>('PRAGMA table_info(waiting)').toArray().some((c) => c.name === 'side')) {
+      ctx.storage.sql.exec('ALTER TABLE waiting ADD COLUMN side INTEGER NOT NULL DEFAULT 10');
+    }
     ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS held (code TEXT, until INTEGER)');
   }
 
   /** Una richiesta alla volta: due arrivi nello stesso istante devono finire nella stessa stanza. */
-  quick(mode: Mode): Promise<string> {
-    const next = this.line.then(() => this.assign(mode));
+  quick(mode: Mode, side: Side): Promise<string> {
+    const next = this.line.then(() => this.assign(mode, side));
     this.line = next.catch(() => {});
     return next;
   }
 
-  private async assign(mode: Mode): Promise<string> {
+  private async assign(mode: Mode, side: Side): Promise<string> {
     const sql = this.ctx.storage.sql;
     const now = Date.now();
     sql.exec('DELETE FROM waiting WHERE seen < ?', now - STALE_MS);
     sql.exec('DELETE FROM held WHERE until < ?', now);
     let code = '';
     while (!code) {
-      const row = sql.exec<{ code: string }>(`SELECT code, ${SEATS} FROM waiting WHERE mode = ? AND seats > 0 ORDER BY seats, seen LIMIT 1`, mode).toArray()[0];
+      const row = sql.exec<{ code: string }>(`SELECT code, ${SEATS} FROM waiting WHERE mode = ? AND side = ? AND seats > 0 ORDER BY seats, seen LIMIT 1`, mode, side).toArray()[0];
       if (!row) break;
       // Il conto dei posti lo decide la stanza: quello scritto qui può essere vecchio.
-      this.report(row.code, mode, await this.env.ROOMS.getByName(row.code).openSeats());
+      this.report(row.code, mode, side, await this.env.ROOMS.getByName(row.code).openSeats());
       if (sql.exec(`SELECT ${SEATS} FROM waiting WHERE code = ? AND seats > 0`, row.code).toArray().length) code = row.code;
     }
-    code ||= await this.create(mode, true, true);
+    code ||= await this.create(mode, side, true, true);
     sql.exec('INSERT INTO held (code, until) VALUES (?, ?)', code, now + HOLD_MS);
     return code;
   }
 
-  async create(mode: Mode, open: boolean, again: boolean): Promise<string> {
+  async create(mode: Mode, side: Side, open: boolean, again: boolean): Promise<string> {
     for (;;) {
       const word = WORDS[Math.floor(Math.random() * WORDS.length)];
       const code = `${word}-${100 + Math.floor(Math.random() * 900)}`;
-      if (await this.env.ROOMS.getByName(code).init(code, mode, open, again)) {
-        if (open) this.report(code, mode, mode);
+      if (await this.env.ROOMS.getByName(code).init(code, mode, side, open, again)) {
+        if (open) this.report(code, mode, side, mode);
         return code;
       }
     }
   }
 
   /** La stanza comunica i posti liberi davvero. Chi è appena entrato libera la sua prenotazione. */
-  report(code: string, mode: Mode, free: number): void {
+  report(code: string, mode: Mode, side: Side, free: number): void {
     const sql = this.ctx.storage.sql;
     if (free <= 0) {
       sql.exec('DELETE FROM waiting WHERE code = ?', code);
@@ -80,6 +84,6 @@ export class Port extends DurableObject<Env> {
         code, before - free,
       );
     }
-    sql.exec('INSERT OR REPLACE INTO waiting (code, mode, free, seen) VALUES (?, ?, ?, ?)', code, mode, free, Date.now());
+    sql.exec('INSERT OR REPLACE INTO waiting (code, mode, side, free, seen) VALUES (?, ?, ?, ?, ?)', code, mode, side, free, Date.now());
   }
 }

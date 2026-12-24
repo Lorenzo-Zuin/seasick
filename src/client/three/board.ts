@@ -1,6 +1,6 @@
 import * as THREE from 'three';
-import type { Held, Kind, PlayerView, Ship } from '../../shared/types';
-import { CELLS, SIZE, isSunk, shipCells } from '../../shared/rules';
+import type { Held, Kind, PlayerView, Ship, Side } from '../../shared/types';
+import { CELLS, SIZE, emptySea, isSunk, shipCells } from '../../shared/rules';
 import { FLAGS, drawFlag } from '../flags';
 import { Kit, ball, canvasTexture, cyl, dispose, ease, wave } from './kit';
 import { ShipModel } from './ships';
@@ -22,7 +22,9 @@ export class Board {
   readonly ships = new Map<Kind, ShipModel>();
   /** Le navi così come il server le ha comunicate. */
   placed: Ship[] = [];
-  shots = '.'.repeat(CELLS);
+  shots: string;
+  /** Dal centro al bordo del mare. */
+  readonly half: number;
   playerId = '';
   nick = '';
   out = false;
@@ -35,6 +37,8 @@ export class Board {
   private readonly buoys: THREE.InstancedMesh;
   private readonly rope: THREE.InstancedMesh;
   private readonly pegs: THREE.InstancedMesh;
+  /** Boe per lato: un multiplo di tre, così agli angoli c'è sempre quella grande. */
+  private readonly perSide: number;
   private readonly spots: [number, number][] = [];
   private readonly flag: THREE.Mesh;
   private readonly labels = new THREE.Group();
@@ -45,16 +49,19 @@ export class Board {
   private keeper: { why: Held; model: ShipModel; beam: THREE.Mesh | null; k: number; leaving: boolean } | null = null;
 
   constructor(
-    readonly index: number, public x: number, public z: number, readonly mine: boolean, flag: number,
+    readonly index: number, public x: number, public z: number, readonly mine: boolean, flag: number, readonly side: Side,
     private readonly ocean: Ocean, private readonly fx: Fx,
   ) {
     this.goal = x;
     this.group.position.set(x, 0, z);
-    const e = 0.22;
-    for (let i = 0; i < 4 * 9; i++) {
-      const side = Math.floor(i / 9);
-      const s = -5 - e + ((i % 9) / 9) * (10 + 2 * e);
-      this.spots.push(side === 0 ? [s, -5 - e] : side === 1 ? [5 + e, s] : side === 2 ? [-s, 5 + e] : [-5 - e, -s]);
+    this.shots = emptySea(side);
+    this.half = side / 2;
+    this.perSide = side === SIZE ? 9 : 6;
+    const e = this.half + 0.22;
+    for (let i = 0; i < 4 * this.perSide; i++) {
+      const edge = Math.floor(i / this.perSide);
+      const s = -e + ((i % this.perSide) / this.perSide) * 2 * e;
+      this.spots.push(edge === 0 ? [s, -e] : edge === 1 ? [e, s] : edge === 2 ? [-s, e] : [-e, -s]);
     }
     this.buoys = new THREE.InstancedMesh(buoyGeo, new THREE.MeshStandardMaterial({ roughness: 0.35, vertexColors: true }), this.spots.length);
     this.rope = new THREE.InstancedMesh(ropeGeo, ropeMat, this.spots.length);
@@ -75,21 +82,21 @@ export class Board {
 
     this.addLabels();
     const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.06, 2.3, 10), new THREE.MeshStandardMaterial({ color: '#ffffff' }));
-    pole.position.set(-5.75, 0.9, -5.4);
+    pole.position.set(-this.half - 0.75, 0.9, -this.half - 0.4);
     pole.castShadow = true;
     const tex = canvasTexture(192, 128, (c) => drawFlag(c, flag, 192, 128));
     this.flag = new THREE.Mesh(
       new THREE.PlaneGeometry(1.35, 0.9, 10, 3).translate(-0.675, -0.45, 0),
       new THREE.MeshStandardMaterial({ map: tex, side: THREE.DoubleSide, roughness: 0.8 }),
     );
-    this.flag.position.set(-5.75, 2.02, -5.4);
+    this.flag.position.set(-this.half - 0.75, 2.02, -this.half - 0.4);
     this.flag.castShadow = true;
     this.group.add(this.buoys, this.pegs, this.labels, pole, this.flag, this.rope);
   }
 
   private addLabels(): void {
     const strip = (text: string[], vertical: boolean) =>
-      canvasTexture(vertical ? 96 : 960, vertical ? 960 : 96, (c) => {
+      canvasTexture(vertical ? 96 : this.side * 96, vertical ? this.side * 96 : 96, (c) => {
         c.font = '800 62px "Gabarito Variable"';
         c.textAlign = 'center';
         c.textBaseline = 'middle';
@@ -111,8 +118,9 @@ export class Board {
       m.position.set(x, 0.2, z);
       this.labels.add(m);
     };
-    add(strip([...'ABCDEFGHIJ'], false), 10, 1, 0, -5.78);
-    add(strip(Array.from({ length: 10 }, (_, i) => String(i + 1)), true), 1, 10, -5.78, 0);
+    const { side, half } = this;
+    add(strip([...'ABCDEFGHIJ'].slice(0, side), false), side, 1, 0, -half - 0.78);
+    add(strip(Array.from({ length: side }, (_, i) => String(i + 1)), true), 1, side, -half - 0.78, 0);
   }
 
   moveTo(x: number, z: number): void {
@@ -132,21 +140,26 @@ export class Board {
   /** La bandiera scatta per dare il via al colpo. Restituisce la cima dell'asta. */
   salute(): THREE.Vector3 {
     void this.fx.run(420, (k) => this.flag.scale.setScalar(1 + Math.sin(k * Math.PI) * 0.45));
-    return new THREE.Vector3(this.x - 5.75, 2.2 + this.ocean.level, this.z - 5.4);
+    return new THREE.Vector3(this.x - this.half - 0.75, 2.2 + this.ocean.level, this.z - this.half - 0.4);
   }
 
   /** Centro di una casella in coordinate del mondo. */
   cell(x: number, y: number, up = 0): THREE.Vector3 {
-    const wx = this.x - 5 + x + 0.5;
-    const wz = this.z - 5 + y + 0.5;
+    return this.around(x + 0.5 - this.half, y + 0.5 - this.half, up);
+  }
+
+  /** Un punto a una certa distanza dal centro del mare, a pelo d'acqua. */
+  around(dx = 0, dz = 0, up = 0): THREE.Vector3 {
+    const wx = this.x + dx;
+    const wz = this.z + dz;
     return new THREE.Vector3(wx, this.ocean.height(wx, wz) + up, wz);
   }
 
   /** Casella sotto un punto dell'acqua, o null se è fuori. */
   at(p: THREE.Vector3): [number, number] | null {
-    const x = Math.floor(p.x - this.x + 5);
-    const y = Math.floor(p.z - this.z + 5);
-    return x >= 0 && y >= 0 && x < SIZE && y < SIZE ? [x, y] : null;
+    const x = Math.floor(p.x - this.x + this.half);
+    const y = Math.floor(p.z - this.z + this.half);
+    return x >= 0 && y >= 0 && x < this.side && y < this.side ? [x, y] : null;
   }
 
   shipAt(x: number, y: number): ShipModel | undefined {
@@ -162,15 +175,20 @@ export class Board {
     this.pegs.instanceColor!.needsUpdate = true;
   }
 
+  /** Appoggia il modello sulle caselle della nave. */
+  seat(m: ShipModel, s: Ship): void {
+    m.putOn(s.x - this.half, s.y - this.half, s.vertical);
+  }
+
   putShip(s: Ship): ShipModel {
     const old = this.ships.get(s.kind);
     if (old && old.style === s.style) {
-      old.putOn(s.x - 5, s.y - 5, s.vertical);
+      this.seat(old, s);
       return old;
     }
     if (old) dispose(old.root);
     const m = new ShipModel(s.kind, s.style);
-    m.putOn(s.x - 5, s.y - 5, s.vertical);
+    this.seat(m, s);
     this.group.add(m.root);
     this.ships.set(s.kind, m);
     return m;
@@ -216,7 +234,7 @@ export class Board {
     if (had) return had;
     const m = new ShipModel('motovedetta', 'paperelle');
     m.root.scale.setScalar(0.46);
-    m.root.position.set((at % SIZE) - 4.5, 0, Math.floor(at / SIZE) - 4.5);
+    m.root.position.set((at % SIZE) + 0.5 - this.half, 0, Math.floor(at / SIZE) + 0.5 - this.half);
     const belt = new Kit();
     for (let i = 0; i < 8; i++) belt.add(ball(0.24, 12), i % 2 ? '#ffffff' : '#ef3e2c', { p: [Math.cos((i / 8) * Math.PI * 2) * 0.92, 0.02, Math.sin((i / 8) * Math.PI * 2) * 0.78], s: [1.35, 0.8, 1.35] });
     m.body.add(belt.build());
@@ -252,10 +270,10 @@ export class Board {
     const near = ease.out(q.k);
     // Sul pennone della bandiera: fuori dalla griglia, così non copre nessuna casella.
     if (q.why === 'raggio') {
-      root.position.set(-6.2 + (1 - near) * 5, 1.75 + (1 - near) * 9 + Math.sin(t * 2) * 0.1 + this.ocean.level, -4.7);
+      root.position.set(-this.half - 1.2 + (1 - near) * 5, 1.75 + (1 - near) * 9 + Math.sin(t * 2) * 0.1 + this.ocean.level, 0.3 - this.half);
       q.beam!.position.copy(root.position);
       q.beam!.scale.setScalar(Math.max(0.01, near * near));
-    } else root.position.set(-6.5, this.ocean.level - (1 - near) * 2.2 + Math.abs(Math.sin(t * 5)) * 0.18, -4.1);
+    } else root.position.set(-this.half - 1.5, this.ocean.level - (1 - near) * 2.2 + Math.abs(Math.sin(t * 5)) * 0.18, 0.9 - this.half);
     root.rotation.y = q.why === 'raggio' ? 0 : -0.9 + Math.sin(t * 5) * 0.2;
     q.model.update(t, dt, 0, look, 1);
     if (q.leaving && q.k === 0) {
@@ -289,7 +307,7 @@ export class Board {
     this.ducks.clear();
     this.hold(null);
     this.placed = [];
-    this.setShots('.'.repeat(CELLS));
+    this.setShots(emptySea(this.side));
   }
 
   update(t: number, dt: number, look: THREE.Vector3 | null, sway: number, dance: number): void {
@@ -299,7 +317,7 @@ export class Board {
     if (!this.shown) return;
     this.spots.forEach(([bx, bz], i) => {
       d.position.set(bx, this.ocean.height(this.x + bx, this.z + bz) + 0.03, bz);
-      d.scale.setScalar(i % 9 === 0 ? 1.75 : i % 3 === 0 ? 1.15 : 0.62);
+      d.scale.setScalar(i % this.perSide === 0 ? 1.75 : i % 3 === 0 ? 1.15 : 0.62);
       d.updateMatrix();
       this.buoys.setMatrixAt(i, d.matrix);
     });
@@ -329,8 +347,8 @@ export class Board {
     if (puff) this.smoke = 0.13;
     for (let i = 0; i < CELLS; i++) {
       const c = this.shots[i];
-      const cx = (i % SIZE) - 4.5;
-      const cz = Math.floor(i / SIZE) - 4.5;
+      const cx = (i % SIZE) + 0.5 - this.half;
+      const cz = Math.floor(i / SIZE) + 0.5 - this.half;
       const show = c === 'o' || (c === 'x' && !this.mine);
       d.position.set(cx, this.ocean.height(this.x + cx, this.z + cz) + 0.1, cz);
       d.rotation.set(Math.sin(t * 1.4 + i) * 0.16, 0, Math.cos(t * 1.2 + i * 2) * 0.16);
