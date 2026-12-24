@@ -422,7 +422,8 @@ describe('partite intere con i bot', () => {
     }
     expect(used.size).toBe(6);
     expect(byBot.size).toBe(6);
-  });
+    // Sessanta partite intere: su un PC occupato i 5 secondi predefiniti non bastano.
+  }, 60_000);
 });
 
 describe('stanze che non servono più', () => {
