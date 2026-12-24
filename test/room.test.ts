@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CELLS, FLEET, isSunk, randomFleet, shipCells } from '../src/shared/rules';
 import { MOVE_OF, TIDE_WASH, freeCells, moveOf, tideFits, untouched } from '../src/shared/moves';
+import type { ScoreEntry } from '../src/server/scores';
 import type { ClientMsg, GameEvent, MoveId, RoomView, ServerMsg, Ship, StyleId } from '../src/shared/types';
 
 vi.mock('cloudflare:workers', () => ({ DurableObject: class { constructor(readonly ctx: unknown, readonly env: unknown) {} } }));
@@ -33,7 +34,7 @@ class Seat {
   }
   /** Il tempo passa un po' a ogni messaggio: altrimenti sembrerebbe una raffica. */
   say(m: ClientMsg) {
-    vi.setSystemTime(Date.now() + 150);
+    vi.setSystemTime(Date.now() + this.table.pace);
     return this.table.room.webSocketMessage(this as never, JSON.stringify(m));
   }
   get me() { return this.room.players.find((p) => p.id === this.room.you)!; }
@@ -45,6 +46,11 @@ class Seat {
 class Table {
   seats: Seat[] = [];
   alarmAt: number | null = null;
+  /** Gli orari passati a setAlarm, uno per chiamata: ognuna conta come una riga scritta. */
+  alarms: number[] = [];
+  saves = 0;
+  /** Quanto passa prima di ogni messaggio. */
+  pace = 150;
   scores: unknown[] = [];
   ready = Promise.resolve();
   room: InstanceType<typeof Room>;
@@ -53,8 +59,14 @@ class Table {
     const stub = { getByName: () => ({ report: async () => {}, add: async (e: unknown) => void this.scores.push(e) }) };
     const ctx = {
       storage: {
-        get: async (k: string) => structuredClone(this.store.get(k)), put: async (k: string, v: unknown) => void this.store.set(k, structuredClone(v)),
-        setAlarm: async (t: number) => void (this.alarmAt = t), deleteAlarm: async () => void (this.alarmAt = null), deleteAll: async () => this.store.clear(),
+        get: async (k: string) => structuredClone(this.store.get(k)), put: async (k: string, v: unknown) => {
+          if (k === 'room') this.saves++;
+          this.store.set(k, structuredClone(v));
+        },
+        getAlarm: async () => this.alarmAt, setAlarm: async (t: number) => void this.alarms.push((this.alarmAt = t)), deleteAlarm: async () => void (this.alarmAt = null), deleteAll: async () => {
+          this.store.clear();
+          this.alarmAt = null;
+        },
       },
       getWebSockets: () => this.seats, acceptWebSocket: (ws: Seat) => void this.seats.push(ws), setWebSocketAutoResponse: () => {}, blockConcurrencyWhile: (f: () => Promise<void>) => (this.ready = f()), waitUntil: () => {},
     };
@@ -72,10 +84,18 @@ class Table {
     await seat.say({ t: 'join', token: uuid(n), lid: uuid(n + 50), nick: `Prova ${n}` });
     return seat;
   }
-  /** Fa scattare la prossima scadenza. */
-  async tick() {
+  /** Fa suonare la sveglia. */
+  async ring() {
     vi.setSystemTime(this.alarmAt!);
+    // Come su Cloudflare: quando suona, la sveglia non è più fissata.
+    this.alarmAt = null;
     await this.room.alarm();
+  }
+  /** Fa scattare la prossima scadenza: la sveglia può suonare una volta in anticipo. */
+  async tick() {
+    const { saves } = this;
+    await this.ring();
+    if (this.saves === saves && this.alarmAt !== null) await this.ring();
   }
   /** Nessun messaggio deve raccontare più di quanto il gioco permette. */
   audit(seat: Seat, ev: GameEvent[]) {
@@ -255,7 +275,8 @@ async function beat(winner: Seat, loser: Seat) {
 
 describe('serie di partite', () => {
   it('al meglio di tre: il punteggio resta, comincia chi ha perso, poi si riparte da zero', async () => {
-    const [a, b] = await duel('sonar', (host) => host.say({ t: 'rules', moves: true, best: 3 }));
+    const [a, b, t] = await duel('sonar', (host) => host.say({ t: 'rules', moves: true, best: 3 }));
+    t.pace = 6000;
     const next = async () => {
       for (const s of [a, b]) await s.say({ t: 'rematch' });
       expect(a.room.phase).toBe('lobby');
@@ -294,6 +315,54 @@ describe('serie di partite', () => {
     expect(a.room.lucky).toMatchObject({ by: a.me.nick, to: b.me.nick });
     expect(a.room.lucky!.odds).toBeGreaterThan(20);
     expect(b.room.lucky).toEqual(a.room.lucky);
+  });
+});
+
+describe('partite che valgono per la classifica', () => {
+  /** Quanto dura nel gioco, al minimo, l'animazione di un tiro: prima non si può tirare di nuovo. È il caso più svelto, quello dei colpi galattici. */
+  const SEEN = { miss: 1530, hit: 1830, sunk: 3730 };
+
+  it('due connessioni che tirano a raffica non entrano in classifica', async () => {
+    const [a, b, t] = await duel('sonar');
+    await beat(a, b);
+    expect(a.room).toMatchObject({ phase: 'over', winner: a.room.you });
+    expect(a.me.points).toBeGreaterThan(500);
+    expect(t.scores).toEqual([]);
+  });
+
+  it('nemmeno se una delle due si arrende dopo dieci tiri', async () => {
+    const [a, b, t] = await duel('sonar');
+    for (const c of [0, 1, 2, 3, 4, 10, 11, 12, 13, 20]) await fire(a, c);
+    await b.say({ t: 'leave' });
+    expect(a.room.phase).toBe('over');
+    expect(t.scores).toEqual([]);
+  });
+
+  it('una partita normale entra in classifica, con il vincitore e chi ha perso', async () => {
+    const [a, b, t] = await duel('sonar');
+    t.pace = 6000;
+    await fire(a, 99);
+    await fire(b, 0);
+    await fire(b, 99);
+    await beat(a, b);
+    expect(t.scores).toHaveLength(1);
+    const entries = t.scores[0] as ScoreEntry[];
+    expect(entries).toHaveLength(2);
+    expect(entries).toContainEqual({ lid: uuid(a.n + 50), nick: a.me.nick, points: a.me.points, won: true });
+    expect(entries).toContainEqual({ lid: uuid(b.n + 50), nick: b.me.nick, points: 10, won: false });
+  });
+
+  it('chi tira appena finisce ogni animazione, il più in fretta possibile, entra lo stesso', async () => {
+    const [a, b, t] = await duel('sonar');
+    // Prima il mare vuoto e poi le navi: i tiri a vuoto sono quelli con meno margine.
+    const cells = freeCells('.'.repeat(CELLS)).reverse();
+    while (a.room.phase === 'playing') {
+      // Un terzo di secondo per scegliere la casella: più svelto di così non clicca nessuno.
+      t.pace = 330 + (shots(a).length ? SEEN[shots(a).at(-1)!.result] : 0);
+      const [s, foe] = a.turn ? [a, b] : [b, a];
+      await fire(s, cells.find((c) => foe.me.shots[c] === '.')!);
+    }
+    expect(t.scores).toHaveLength(1);
   });
 });
 
@@ -361,7 +430,8 @@ describe('stanze che non servono più', () => {
     const t = new Table();
     await t.open(2);
     await t.sit(1);
-    // In attesa, con una persona collegata, il gioco non ha scadenze: resta solo il controllo.
+    // La sveglia della stanza appena aperta suona a vuoto. Poi, con una persona collegata, non ci sono scadenze: resta solo il controllo.
+    await t.ring();
     expect(t.alarmAt).toBeGreaterThan(Date.now() + 3_600_000);
     t.seats.length = 0;
     for (let i = 0; i < 5 && t.saved; i++) await t.tick();
@@ -376,6 +446,54 @@ describe('stanze che non servono più', () => {
     await a.say({ t: 'chat', text: 'ciao' });
     await a.say({ t: 'rules', moves: false, best: 3 });
     expect(t.alarmAt).toBe(check);
+  });
+
+  it('in partita la sveglia non si sposta a ogni tiro, e il turno scade comunque all’ora giusta', async () => {
+    const [a, b, t] = await duel('esca');
+    t.pace = 10_000;
+    /** Come su Cloudflare: la sveglia suona da sola mentre chi gioca pensa. */
+    const think = async () => {
+      const end = Date.now() + t.pace;
+      while (t.alarmAt! <= end) await t.ring();
+      vi.setSystemTime(end - t.pace);
+    };
+    const from = { saves: t.saves, alarms: t.alarms.length };
+    let n = 0;
+    while (a.room.phase === 'playing') {
+      const [s, foe] = a.turn ? [a, b] : [b, a];
+      await think();
+      await fire(s, freeCells(foe.me.shots)[0]);
+      n++;
+    }
+    expect([...a.errors, ...b.errors]).toEqual([]);
+    expect(shots(a).some((e) => e.auto)).toBe(false);
+    // Un salvataggio per tiro, ma la sveglia si fissa circa una volta ogni tre.
+    expect(t.saves - from.saves).toBe(n);
+    expect(t.alarms.length - from.alarms).toBeLessThan(n * 0.45);
+  });
+
+  it('una sveglia che suona prima del tempo non gioca, non salva e non manda niente: si fissa sulla scadenza', async () => {
+    const [a, b, t] = await duel('sonar');
+    vi.setSystemTime(Date.now() + 10_000);
+    await fire(a, 99);
+    const due = Date.now() + b.room.msLeft;
+    expect(t.alarmAt).toBeLessThan(due);
+    const { saves } = t;
+    const { syncs } = b;
+    await t.ring();
+    expect([t.saves, b.syncs, t.alarmAt]).toEqual([saves, syncs, due]);
+    // Alla scadenza vera parte il tiro automatico di chi non ha giocato.
+    await t.ring();
+    expect(Date.now()).toBe(due);
+    expect(shots(b).at(-1)).toMatchObject({ by: b.room.you, auto: true });
+  });
+
+  it('una scadenza più vicina anticipa la sveglia', async () => {
+    const [a, , t] = await duel('sonar');
+    const before = t.alarmAt!;
+    await t.room.webSocketClose(a as never);
+    expect(t.alarmAt).toBe(Date.now() + 12_000);
+    expect(t.alarmAt).toBeLessThan(before);
   });
 
   it('le connessioni che non entrano in stanza non si accumulano: restano le ultime otto', async () => {

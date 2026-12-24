@@ -64,6 +64,9 @@ interface State {
   botAt: number | null;
   winner: string | null;
   fired: number;
+  startedAt: number;
+  /** Quanto deve durare almeno la partita, con i tiri fatti finora, per valere in classifica. */
+  leastMs: number;
   emptyAt: number | null;
   moves: boolean;
   best: Best;
@@ -79,6 +82,11 @@ type Shot = Extract<GameEvent, { t: 'shot' }>;
 const ANIM_MS = { miss: 3200, hit: 3600, sunk: 6000 } as const;
 const MOVE_MS: Record<MoveId, number> = { sonar: 3000, catena: 1200, esca: 0, marea: 4200, raggio: 3000, abbuffata: 1400 };
 const QUACK_MS = 2400;
+/**
+ * Parte di quei tempi che nessuno può saltare. Il gioco lascia tirare di nuovo appena finisce l'animazione, che dura poco più della metà:
+ * una partita più corta di così l'ha giocata un programma. Si guarda la somma e non il singolo tiro, perché chi ricarica la pagina non rivede l'animazione.
+ */
+const LEAST = 0.5;
 const SKIP_MS = 2000;
 const SEAT_GRACE_MS = 25_000;
 const EMPTY_MS = 3 * 60_000;
@@ -110,18 +118,20 @@ export class Room extends DurableObject<Env> {
   private pace = new Map<string, number>();
   private news: Promise<unknown> = Promise.resolve();
   private traffic = new WeakMap<WebSocket, { from: number; n: number }>();
-  /** Il prossimo controllo di chi è collegato, se è l'unica scadenza della stanza. */
-  private checkAt: number | null = null;
+  /** L'orario della sveglia già fissata: ogni volta che si fissa conta come una riga scritta. */
+  private wakeAt: number | null = null;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'));
     void ctx.blockConcurrencyWhile(async () => {
       const saved = await ctx.storage.get<State>('room');
+      this.wakeAt = await ctx.storage.getAlarm();
       // Le stanze aperte con la versione precedente finiscono con le regole che avevano.
       this.s = saved
         ? {
           ...saved, moves: saved.moves ?? false, best: saved.best ?? 1, champion: saved.champion ?? null, starter: saved.starter ?? null, lucky: saved.lucky ?? null,
+          startedAt: saved.startedAt ?? 0, leastMs: saved.leastMs ?? 0,
           players: saved.players.map((p) => ({ ...p, sets: p.sets ?? 0, used: p.used ?? false, decoy: p.decoy ?? null, held: p.held ?? null, spare: p.spare ?? 0, echo: p.echo ?? null })),
         }
         : null;
@@ -137,7 +147,7 @@ export class Room extends DurableObject<Env> {
     if (this.s) return false;
     this.s = {
       code, mode, open, again, phase: 'lobby', host: '', seq: 0, match: 0, ranked: true, players: [],
-      turn: null, deadline: null, botAt: null, winner: null, fired: 0, emptyAt: Date.now() + UNUSED_MS - EMPTY_MS,
+      turn: null, deadline: null, botAt: null, winner: null, fired: 0, startedAt: 0, leastMs: 0, emptyAt: Date.now() + UNUSED_MS - EMPTY_MS,
       moves: true, best: 1, champion: null, starter: null, lucky: null,
     };
     await this.save();
@@ -453,6 +463,8 @@ export class Room extends DurableObject<Env> {
     s.phase = 'playing';
     s.match++;
     s.fired = 0;
+    s.startedAt = Date.now();
+    s.leastMs = 0;
     s.winner = null;
     s.lucky = null;
     s.ranked = s.players.every((p) => !p.bot);
@@ -664,7 +676,9 @@ export class Room extends DurableObject<Env> {
   private advance(from: Player, hit: boolean, animMs: number): GameEvent[] {
     const s = this.s!;
     const alive = s.players.filter((p) => !p.out);
+    // L'ultimo tiro chiude la partita subito: la sua animazione non conta.
     if (alive.length === 1) return this.finish(alive[0]);
+    s.leastMs += animMs * LEAST;
     const free = hit && s.again;
     if (!from.out && (free || from.spare > 0)) {
       if (!free) from.spare--;
@@ -710,7 +724,9 @@ export class Room extends DurableObject<Env> {
     if (winner.sets >= winsNeeded(s.best)) s.champion = winner.id;
     s.starter = s.players.reduce((a, b) => (b.place > a.place ? b : a)).id;
     for (const p of s.players) p.total += p.points;
-    if (s.ranked && fought) {
+    // Chi gioca contro sé stesso con un programma non deve riempire la classifica.
+    const lived = Date.now() - s.startedAt >= s.leastMs;
+    if (s.ranked && fought && lived) {
       const entries = s.players
         .filter((p) => p.points > 0)
         .map((p) => ({ lid: p.lid, nick: p.nick, points: p.points, won: p === winner }));
@@ -739,6 +755,8 @@ export class Room extends DurableObject<Env> {
   // --- tempo ----------------------------------------------------------------
 
   async alarm(): Promise<void> {
+    // La sveglia appena suonata non c'è più: la prossima va sempre fissata.
+    this.wakeAt = null;
     const s = this.s;
     if (!s) return;
     // Una connessione può cadere senza avviso: chi non c'è più libera il posto, e la stanza vuota si cancella.
@@ -752,6 +770,7 @@ export class Room extends DurableObject<Env> {
       await this.news;
       this.s = null;
       this.chat = [];
+      this.wakeAt = null;
       await this.ctx.storage.deleteAll();
       return;
     }
@@ -780,6 +799,8 @@ export class Room extends DurableObject<Env> {
       if (p.idle >= (p.goneAt === null ? 3 : 2)) ev.push(...this.desert(p));
       else ev.push(...this.playFor(p, true));
     }
+    // La sveglia può suonare prima della scadenza: non è successo niente, va solo fissata di nuovo.
+    if (!ev.length) return this.wake();
     await this.commit(ev);
   }
 
@@ -834,25 +855,29 @@ export class Room extends DurableObject<Env> {
   }
 
   private async save(): Promise<void> {
+    await this.ctx.storage.put('room', this.s!);
+    await this.wake();
+  }
+
+  /**
+   * Fissa la sveglia per la prossima scadenza. Se ce n'è già una che suona prima, resta quella: ogni tiro allunga il turno,
+   * e spostarla ogni volta costerebbe una riga scritta per tiro. Quando suona, `alarm` fissa quella giusta.
+   */
+  private async wake(): Promise<void> {
     const s = this.s!;
-    await this.ctx.storage.put('room', s);
-    const times: number[] = [];
+    const now = Date.now();
+    // Senza altre scadenze resta un controllo ogni tanto: una stanza che nessuno sveglia più non rimane salvata per sempre.
+    const times = [now + CHECK_MS];
     if (s.emptyAt !== null) times.push(s.emptyAt + EMPTY_MS);
-    if (s.phase === 'playing') times.push(Math.min(s.deadline ?? Infinity, s.botAt ?? Infinity));
+    if (s.phase === 'playing') times.push(s.deadline ?? Infinity, s.botAt ?? Infinity);
     else {
       if (s.deadline !== null) times.push(s.deadline);
       for (const p of s.players) if (!p.bot && p.goneAt !== null) times.push(p.goneAt + SEAT_GRACE_MS);
     }
-    const next = Math.min(...times);
-    if (Number.isFinite(next)) {
-      this.checkAt = null;
-      return this.ctx.storage.setAlarm(Math.max(next, Date.now() + 20));
-    }
-    // Senza altre scadenze resta un controllo ogni tanto: una stanza che nessuno sveglia più non rimane salvata per sempre.
-    // Il controllo già fissato non si sposta a ogni salvataggio.
-    if (this.checkAt !== null && this.checkAt > Date.now()) return;
-    this.checkAt = Date.now() + CHECK_MS;
-    await this.ctx.storage.setAlarm(this.checkAt);
+    const at = Math.max(Math.min(...times), now + 20);
+    if (this.wakeAt !== null && this.wakeAt <= at) return;
+    this.wakeAt = at;
+    await this.ctx.storage.setAlarm(at);
   }
 
   /** La stanza vista da un giocatore: le navi avversarie a galla non escono mai dal server. */

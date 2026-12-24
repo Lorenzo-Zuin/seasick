@@ -10,6 +10,9 @@ export interface ScoreEntry {
   won: boolean;
 }
 
+/** Partite al giorno che contano per ogni giocatore: basta per giocare ore, non per accumulare punti con un programma. */
+export const DAY_MAX = 20;
+
 const day = (at = Date.now()): string =>
   new Intl.DateTimeFormat('sv-SE', { timeZone: 'Europe/Rome' }).format(new Date(at));
 
@@ -27,6 +30,10 @@ export class Scores extends DurableObject<Env> {
   async add(entries: ScoreEntry[]): Promise<void> {
     this.purge();
     for (const e of entries) {
+      const { n } = this.ctx.storage.sql
+        .exec<{ n: number }>('SELECT COALESCE(SUM(matches), 0) AS n FROM scores WHERE day = ? AND lid = ?', day(), e.lid)
+        .one();
+      if (n >= DAY_MAX) continue;
       this.ctx.storage.sql.exec(
         `INSERT INTO scores VALUES (?, ?, ?, ?, ?, 1)
          ON CONFLICT (day, lid, nick) DO UPDATE SET
